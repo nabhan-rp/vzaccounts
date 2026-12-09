@@ -1,0 +1,1621 @@
+import express, { type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import {
+  VZ_ECOSYSTEM_OAUTH_CLIENTS,
+  VZ_MAIL_DOMAIN,
+  base64UrlEncode,
+  buildTotpOtpauthUri,
+  constantTimeEqualString,
+  evaluateLogin2faPolicy,
+  evaluatePasswordStrength,
+  generateBase32Secret,
+  generateRecoveryPhrase,
+  generateTotpCode,
+  generateUsernameSuggestions,
+  isValidExternalEmail,
+  normalizeRecoveryPhrase,
+  sanitizeUsername,
+  validateBirthDate,
+  validateOAuthRedirect,
+  validatePhoneNumber,
+  validateUsername,
+  verifyPkceS256,
+  verifyRecoveryPhraseWords,
+  verifyTotpCode,
+  type AccountType,
+  type GenderOption,
+  type PhoneChannel,
+  type TwoFactorMethodType,
+} from './src/lib/authCore';
+import {
+  buildProviderAuthorizeUrl,
+  exchangeProviderCodeForProfile,
+  getProviderCredentials,
+  getSocialConfigStatus,
+  isAnySocialProvider,
+  isOAuthSocialProvider,
+  type OAuthSocialProvider,
+  type SocialEnvSource,
+  type SocialProvider,
+} from './src/lib/socialOAuth';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+// Production email verification runs natively on Cloudflare Workers Paid (`SEND_EMAIL` binding
+// from `security@noreply.vz.gay`); local Express preview does not have the Cloudflare binding.
+const HAS_OUTBOUND_MAIL = false;
+const HAS_PHONE_API = Boolean(
+  process.env.TELEGRAM_BOT_TOKEN ||
+    process.env.WHATSAPP_CLOUD_TOKEN ||
+    process.env.SMS_GATEWAY_URL
+);
+
+// Ephemeral in-memory fallback signing key if SESSION_SECRET is unset (never hardcoded)
+const SESSION_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
+    ? process.env.SESSION_SECRET
+    : crypto.randomBytes(32).toString('hex');
+
+interface PasskeyRecord {
+  id: string;
+  label: string;
+  credentialId: string;
+  createdAt: string;
+}
+
+interface UserRecord {
+  id: string;
+  username: string;
+  vzMail: string;
+  primaryEmail: string;
+  primaryEmailVerified: boolean;
+  firstName: string;
+  middleName: string;
+  lastName: string;
+  birthPlace: string;
+  birthDate: string;
+  gender: GenderOption;
+  customGender: string;
+  accountType: AccountType;
+  passwordHash: string | null;
+  passwordEnabled: boolean;
+  recoveryEmail: string | null;
+  recoveryEmailVerified: boolean;
+  phoneNumber: string | null;
+  phoneChannel: PhoneChannel;
+  phoneVerified: boolean;
+  totpSecret: string | null;
+  totpEnabled: boolean;
+  recoveryPhraseWords: string[] | null;
+  recoveryPhraseEnabled: boolean;
+  passkeys: PasskeyRecord[];
+  socialProviders: Array<{ provider: SocialProvider; email: string; linkedAt: string }>;
+  createdAt: string;
+}
+
+const socialOAuthStates = new Map<
+  string,
+  {
+    provider: OAuthSocialProvider;
+    codeVerifier: string;
+    redirectUri: string;
+    deviceId: string;
+    expiresAt: number;
+  }
+>();
+
+function getLocalAppOrigin(req: Request): string {
+  if (process.env.APP_URL && process.env.APP_URL.startsWith('http')) {
+    return process.env.APP_URL.replace(/\/+$/, '');
+  }
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol;
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
+
+function sendOAuthPopupCallbackHtml(
+  res: Response,
+  provider: OAuthSocialProvider,
+  errorCode?: string
+) {
+  const safeError = errorCode ? errorCode.replace(/[^a-zA-Z0-9_]/g, '') : '';
+  const payloadJson = safeError
+    ? JSON.stringify({ type: 'VZ_OAUTH_ERROR', provider, error: safeError })
+    : JSON.stringify({ type: 'VZ_OAUTH_SUCCESS', provider });
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  return res.send(`<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><title>Akun VZ</title></head>
+<body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#F0F4F9;color:#1F1F1F;margin:0;">
+  <p style="font-size:14px;">${safeError ? 'Gagal menyelesaikan proses masuk.' : 'Berhasil masuk. Menutup jendela...'}</p>
+  <script>
+    (function () {
+      var payload = ${payloadJson};
+      if (window.opener && !window.opener.closed) {
+        try {
+          window.opener.postMessage(payload, window.location.origin);
+        } catch (e) {}
+        window.close();
+      } else {
+        window.location.replace('/');
+      }
+    })();
+  </script>
+</body>
+</html>`);
+}
+
+interface SessionRecord {
+  tokenHash: string;
+  userId: string;
+  amr: string[];
+  createdAt: number;
+  expiresAt: number;
+}
+
+interface OtpRecord {
+  codeHash: string;
+  expiresAt: number;
+  attempts: number;
+}
+
+interface MfaChallengeRecord {
+  userId: string;
+  availableMethods: TwoFactorMethodType[];
+  phraseIndices: number[];
+  expiresAt: number;
+  attempts: number;
+}
+
+interface OAuthCodeRecord {
+  userId: string;
+  clientId: string;
+  redirectUri: string;
+  scope: string;
+  codeChallenge?: string;
+  nonce?: string;
+  expiresAt: number;
+}
+
+// ============================================================================
+// Password Hashing (Node scrypt + constant-time comparison)
+// ============================================================================
+function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+
+function verifyPasswordScrypt(password: string, stored: string): boolean {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function sha256(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function hmacSign(value: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(value).digest('base64url');
+}
+
+function generateOtp6(): string {
+  return String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+}
+
+// ============================================================================
+// In-Memory State Mirror (Local Express Dev Server for Preview & Verification)
+// Production deploys via cloudflare/worker-accounts.ts using Cloudflare D1 & KV.
+// ============================================================================
+const usersById = new Map<string, UserRecord>();
+const sessionsByHash = new Map<string, SessionRecord>();
+const regEmailOtps = new Map<string, OtpRecord>();
+const regVerifiedEmails = new Map<string, { email: string; expiresAt: number }>();
+const loginOtps = new Map<string, OtpRecord>();
+const mfaChallenges = new Map<string, MfaChallengeRecord>();
+const pendingTotpSetups = new Map<string, { secret: string; expiresAt: number }>();
+const pendingPhoneSetups = new Map<
+  string,
+  { phone: string; channel: PhoneChannel; codeHash: string; expiresAt: number }
+>();
+const oauthCodes = new Map<string, OAuthCodeRecord>();
+const oauthAccessTokens = new Map<string, { userId: string; clientId: string; scope: string; expiresAt: number }>();
+const rateLimits = new Map<string, { count: number; resetAt: number }>();
+
+type PublicJwkWithKid = JsonWebKey & { kid?: string };
+
+// OIDC ECDSA P-256 signing keypair (in-memory for local preview)
+let oidcKeyPairPromise: Promise<{ privateKey: CryptoKey; publicJwk: PublicJwkWithKid }> | null = null;
+function getOidcKeyPair() {
+  if (!oidcKeyPairPromise) {
+    oidcKeyPairPromise = (async () => {
+      const pair = (await crypto.subtle.generateKey(
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        true,
+        ['sign', 'verify']
+      )) as CryptoKeyPair;
+      const pub = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as JsonWebKey;
+      return {
+        privateKey: pair.privateKey,
+        publicJwk: { ...pub, use: 'sig', alg: 'ES256', kid: 'vzaccounts-es256-1' } as PublicJwkWithKid,
+      };
+    })();
+  }
+  return oidcKeyPairPromise;
+}
+
+async function signOidcJwt(payload: Record<string, unknown>): Promise<string> {
+  const { privateKey, publicJwk } = await getOidcKeyPair();
+  const header = { alg: 'ES256', typ: 'JWT', kid: publicJwk.kid };
+  const enc = new TextEncoder();
+  const h64 = base64UrlEncode(enc.encode(JSON.stringify(header)));
+  const p64 = base64UrlEncode(enc.encode(JSON.stringify(payload)));
+  const input = `${h64}.${p64}`;
+  const sig = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    privateKey,
+    enc.encode(input)
+  );
+  return `${input}.${base64UrlEncode(new Uint8Array(sig))}`;
+}
+
+function checkRateLimitLocal(key: string, max: number, windowMs: number): boolean {
+  const now = Date.now();
+  const existing = rateLimits.get(key);
+  if (!existing || existing.resetAt < now) {
+    rateLimits.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (existing.count >= max) return false;
+  existing.count += 1;
+  return true;
+}
+
+function findUserByIdentifier(raw: string): UserRecord | undefined {
+  const clean = raw.trim().replace(/^@+/, '').toLowerCase();
+  if (!clean) return undefined;
+  for (const user of usersById.values()) {
+    if (
+      user.username === clean ||
+      user.vzMail === clean ||
+      user.primaryEmail === clean
+    ) {
+      return user;
+    }
+  }
+  return undefined;
+}
+
+function getEnabled2faMethods(user: UserRecord): TwoFactorMethodType[] {
+  const list: TwoFactorMethodType[] = [];
+  if (user.totpEnabled && user.totpSecret) list.push('totp');
+  if (user.recoveryEmail && user.recoveryEmailVerified) list.push('recovery_email');
+  if (user.recoveryPhraseEnabled && user.recoveryPhraseWords) list.push('recovery_phrase');
+  if (user.passkeys.length > 0) list.push('passkey');
+  if (user.phoneVerified && user.phoneNumber) list.push('phone_otp');
+  return list;
+}
+
+function serializeUserPublic(user: UserRecord) {
+  const fullName = [user.firstName, user.middleName, user.lastName].filter(Boolean).join(' ');
+  return {
+    id: user.id,
+    username: user.username,
+    vzMail: user.vzMail,
+    primaryEmail: user.primaryEmail,
+    primaryEmailVerified: user.primaryEmailVerified,
+    firstName: user.firstName,
+    middleName: user.middleName,
+    lastName: user.lastName,
+    fullName,
+    birthPlace: user.birthPlace,
+    birthDate: user.birthDate,
+    gender: user.gender,
+    customGender: user.customGender,
+    accountType: user.accountType,
+    passwordEnabled: user.passwordEnabled,
+    recoveryEmail: user.recoveryEmail,
+    recoveryEmailVerified: user.recoveryEmailVerified,
+    phoneNumber: user.phoneNumber,
+    phoneChannel: user.phoneChannel,
+    phoneVerified: user.phoneVerified,
+    totpEnabled: user.totpEnabled,
+    recoveryPhraseEnabled: user.recoveryPhraseEnabled,
+    passkeys: user.passkeys,
+    enabled2faMethods: getEnabled2faMethods(user),
+    socialProviders: user.socialProviders,
+    createdAt: user.createdAt,
+  };
+}
+
+function maskEmail(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!local || !domain) return email;
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}${'•'.repeat(Math.max(2, local.length - 2))}@${domain}`;
+}
+
+function maskPhone(phone: string): string {
+  if (phone.length <= 6) return phone;
+  return `${phone.slice(0, 4)}••••${phone.slice(-3)}`;
+}
+
+function extractSessionToken(req: Request): string | null {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  const cookieHeader = req.headers.cookie ?? '';
+  const match = cookieHeader.match(/(?:^|;\s*)vz_session=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function getAuthenticatedUser(req: Request): { user: UserRecord; session: SessionRecord } | null {
+  const token = extractSessionToken(req);
+  if (!token) return null;
+  const hash = sha256(token);
+  const sess = sessionsByHash.get(hash);
+  if (!sess || sess.expiresAt < Date.now()) {
+    if (sess) sessionsByHash.delete(hash);
+    return null;
+  }
+  const user = usersById.get(sess.userId);
+  if (!user) return null;
+  return { user, session: sess };
+}
+
+function issueSession(res: Response, user: UserRecord, amr: string[]): string {
+  const rawToken = `${crypto.randomBytes(24).toString('base64url')}.${hmacSign(user.id)}`;
+  const hash = sha256(rawToken);
+  const now = Date.now();
+  const maxAgeMs = 1000 * 60 * 60 * 24 * 14;
+  sessionsByHash.set(hash, {
+    tokenHash: hash,
+    userId: user.id,
+    amr,
+    createdAt: now,
+    expiresAt: now + maxAgeMs,
+  });
+  res.setHeader(
+    'Set-Cookie',
+    `vz_session=${encodeURIComponent(rawToken)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${Math.floor(maxAgeMs / 1000)}`
+  );
+  return rawToken;
+}
+
+function verifyCsrfGuard(req: Request): boolean {
+  // Require X-Requested-With on state-changing requests authenticated via cookie
+  if (req.headers.authorization?.startsWith('Bearer ')) return true;
+  if (req.headers['x-requested-with'] === 'VZAccounts') return true;
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
+  if (!origin || !host) return true;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+async function createServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '64kb' }));
+  app.use(express.urlencoded({ extended: false }));
+
+  // Global security & noindex headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // ==========================================================================
+  // OIDC Discovery & JWKS
+  // ==========================================================================
+  app.get('/.well-known/openid-configuration', (req, res) => {
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol;
+    const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
+    const issuer = process.env.APP_URL || `${proto}://${host}`;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      issuer,
+      authorization_endpoint: `${issuer}/oauth/authorize`,
+      token_endpoint: `${issuer}/oauth/token`,
+      userinfo_endpoint: `${issuer}/oauth/userinfo`,
+      revocation_endpoint: `${issuer}/oauth/revoke`,
+      end_session_endpoint: `${issuer}/oauth/logout`,
+      jwks_uri: `${issuer}/.well-known/jwks.json`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      subject_types_supported: ['public'],
+      id_token_signing_alg_values_supported: ['ES256'],
+      scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      code_challenge_methods_supported: ['S256'],
+    });
+  });
+
+  app.get('/.well-known/jwks.json', async (_req, res) => {
+    const { publicJwk } = await getOidcKeyPair();
+    res.json({ keys: [publicJwk] });
+  });
+
+  // ==========================================================================
+  // Session, Social Config & Account Lookup
+  // ==========================================================================
+  app.get('/api/auth/social/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getSocialConfigStatus(process.env as SocialEnvSource));
+  });
+
+  function upsertLocalSocialUser(params: {
+    provider: SocialProvider;
+    email: string;
+    fullName?: string;
+    preferredHandle?: string;
+  }): UserRecord {
+    const normalizedEmail = params.email.trim().toLowerCase();
+    let user = Array.from(usersById.values()).find((u) => u.primaryEmail === normalizedEmail);
+    if (!user) {
+      const nameParts = (params.fullName || normalizedEmail.split('@')[0]).trim().split(/\s+/);
+      const firstName = nameParts[0] || 'Pengguna';
+      const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
+      const baseHandle = sanitizeUsername(
+        params.preferredHandle || normalizedEmail.split('@')[0] || 'vzuser'
+      ).replace(/[^a-z0-9._-]/g, '');
+      let candidate = validateUsername(baseHandle).valid
+        ? baseHandle
+        : `vz${crypto.randomInt(1000, 9999)}`;
+      while (Array.from(usersById.values()).some((u) => u.username === candidate)) {
+        candidate = `${candidate.slice(0, 24)}${crypto.randomInt(10, 99)}`;
+      }
+      user = {
+        id: `vzu_${crypto.randomBytes(12).toString('base64url')}`,
+        username: candidate,
+        vzMail: `${candidate}@${VZ_MAIL_DOMAIN}`,
+        primaryEmail: normalizedEmail,
+        primaryEmailVerified: true,
+        firstName,
+        middleName: '',
+        lastName,
+        birthPlace: '',
+        birthDate: '2000-01-01',
+        gender: 'prefer_not_to_say',
+        customGender: '',
+        accountType: 'personal',
+        passwordHash: null,
+        passwordEnabled: false,
+        recoveryEmail: normalizedEmail,
+        recoveryEmailVerified: true,
+        phoneNumber: null,
+        phoneChannel: 'telegram',
+        phoneVerified: false,
+        totpSecret: null,
+        totpEnabled: false,
+        recoveryPhraseWords: null,
+        recoveryPhraseEnabled: false,
+        passkeys: [],
+        socialProviders: [
+          { provider: params.provider, email: normalizedEmail, linkedAt: new Date().toISOString() },
+        ],
+        createdAt: new Date().toISOString(),
+      };
+      usersById.set(user.id, user);
+    } else if (!user.socialProviders.some((s) => s.provider === params.provider)) {
+      user.socialProviders.push({
+        provider: params.provider,
+        email: normalizedEmail,
+        linkedAt: new Date().toISOString(),
+      });
+    }
+    return user;
+  }
+
+  // Auth0 React SPA SDK token bridge (`POST /api/auth/social/auth0/bridge`)
+  app.post('/api/auth/social/auth0/bridge', async (req, res) => {
+    const { accessToken } = req.body as { accessToken?: string };
+    if (!accessToken || typeof accessToken !== 'string') {
+      return res.status(400).json({ ok: false, error: 'SOCIAL_LOGIN_FAILED' });
+    }
+    const legacyIssuer = (
+      process.env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay'
+    ).replace(/\/+$/, '');
+    try {
+      const userInfoResp = await fetch(`${legacyIssuer}/userinfo`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!userInfoResp.ok) {
+        return res.status(401).json({ ok: false, error: 'SOCIAL_LOGIN_FAILED' });
+      }
+      const profile = (await userInfoResp.json()) as {
+        sub?: string;
+        email?: string;
+        email_verified?: boolean;
+        name?: string;
+        nickname?: string;
+      };
+      if (!profile.sub || !profile.email || profile.email_verified !== true) {
+        return res.status(403).json({ ok: false, error: 'SOCIAL_EMAIL_UNVERIFIED' });
+      }
+      const user = upsertLocalSocialUser({
+        provider: 'auth0',
+        email: profile.email,
+        fullName: profile.name,
+        preferredHandle: profile.nickname,
+      });
+      const token = issueSession(res, user, ['social_auth0']);
+      return res.json({ ok: true, token, user: serializeUserPublic(user) });
+    } catch {
+      return res.status(502).json({ ok: false, error: 'SOCIAL_LOGIN_FAILED' });
+    }
+  });
+
+  // Unified Plug-and-Play OAuth 2.0 / OIDC (+ PKCE S256) URL builder for all 13 external providers
+  app.get('/api/auth/social/:provider/url', (req, res) => {
+    const provider = req.params.provider;
+    if (!isOAuthSocialProvider(provider)) {
+      return res.status(400).json({ ok: false, error: 'UNSUPPORTED_PROVIDER' });
+    }
+    const envSource = process.env as SocialEnvSource;
+    if (!getProviderCredentials(envSource, provider).ready) {
+      return res.status(503).json({ ok: false, error: 'PROVIDER_NOT_CONFIGURED' });
+    }
+
+    const origin = getLocalAppOrigin(req);
+    const redirectUri = `${origin}/api/auth/social/${provider}/callback`;
+    const state = crypto.randomBytes(24).toString('base64url');
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto
+      .createHash('sha256')
+      .update(codeVerifier)
+      .digest('base64url');
+    const deviceId = crypto.randomBytes(16).toString('base64url');
+
+    const authorizeUrl = buildProviderAuthorizeUrl(provider, envSource, {
+      state,
+      codeChallenge,
+      redirectUri,
+      deviceId,
+    });
+    if (!authorizeUrl) {
+      return res.status(503).json({ ok: false, error: 'PROVIDER_NOT_CONFIGURED' });
+    }
+
+    socialOAuthStates.set(state, {
+      provider,
+      codeVerifier,
+      redirectUri,
+      deviceId,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+
+    return res.json({ ok: true, url: authorizeUrl });
+  });
+
+  // Unified OAuth 2.0 / OIDC Callback handler (supports GET & POST for Apple form_post, /callback & /callback/)
+  app.all(
+    ['/api/auth/social/:provider/callback', '/api/auth/social/:provider/callback/'],
+    async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        return res.status(405).send('Method Not Allowed');
+      }
+      const provider = req.params.provider;
+      if (!isOAuthSocialProvider(provider)) {
+        return res.status(400).send('Unsupported provider');
+      }
+
+      const source = req.method === 'POST' ? (req.body as Record<string, unknown>) : req.query;
+      const code = String(source?.code || '');
+      const state = String(source?.state || '');
+      const callbackDeviceId = String(source?.device_id || '');
+      const appleUserJson =
+        typeof source?.user === 'string' && source.user ? source.user : undefined;
+
+      const envSource = process.env as SocialEnvSource;
+      const saved = socialOAuthStates.get(state);
+      socialOAuthStates.delete(state);
+
+      if (
+        !code ||
+        !saved ||
+        saved.provider !== provider ||
+        saved.expiresAt < Date.now() ||
+        !getProviderCredentials(envSource, provider).ready
+      ) {
+        return sendOAuthPopupCallbackHtml(res, provider, 'SOCIAL_LOGIN_FAILED');
+      }
+
+      const exchange = await exchangeProviderCodeForProfile(provider, envSource, {
+        code,
+        codeVerifier: saved.codeVerifier,
+        redirectUri: saved.redirectUri,
+        deviceId: callbackDeviceId || saved.deviceId,
+        appleUserJson,
+      });
+
+      if (!exchange.ok) {
+        return sendOAuthPopupCallbackHtml(res, provider, exchange.error);
+      }
+
+      const fullName = [exchange.profile.firstName, exchange.profile.lastName]
+        .filter(Boolean)
+        .join(' ');
+      const user = upsertLocalSocialUser({
+        provider: exchange.profile.provider,
+        email: exchange.profile.email,
+        fullName,
+        preferredHandle: exchange.profile.preferredHandle,
+      });
+      issueSession(res, user, [`social_${provider}`]);
+      return sendOAuthPopupCallbackHtml(res, provider);
+    }
+  );
+
+  app.get('/api/auth/social/auth0/start', (req, res) => {
+    const legacyIssuer = (
+      process.env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay'
+    ).replace(/\/+$/, '');
+    if (!process.env.AUTH0_CLIENT_ID) {
+      return res.redirect(302, legacyIssuer);
+    }
+    const issuer = getLocalAppOrigin(req);
+    const state = crypto.randomBytes(24).toString('base64url');
+    const authorizeUrl = new URL(`${legacyIssuer}/authorize`);
+    authorizeUrl.searchParams.set('response_type', 'code');
+    authorizeUrl.searchParams.set('client_id', process.env.AUTH0_CLIENT_ID);
+    authorizeUrl.searchParams.set('redirect_uri', `${issuer}/api/auth/social/auth0/callback`);
+    authorizeUrl.searchParams.set('scope', 'openid profile email');
+    authorizeUrl.searchParams.set('state', state);
+    return res.redirect(302, authorizeUrl.toString());
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const auth = getAuthenticatedUser(req);
+    if (!auth) {
+      return res.json({ authenticated: false, user: null });
+    }
+    return res.json({
+      authenticated: true,
+      user: serializeUserPublic(auth.user),
+      amr: auth.session.amr,
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractSessionToken(req);
+    if (token) {
+      sessionsByHash.delete(sha256(token));
+    }
+    res.setHeader(
+      'Set-Cookie',
+      'vz_session=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0'
+    );
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/identifier', (req, res) => {
+    const { identifier } = req.body as { identifier?: string };
+    const clean = (identifier ?? '').trim();
+    if (!clean) {
+      return res.status(400).json({ ok: false, error: 'IDENTIFIER_REQUIRED' });
+    }
+    const user = findUserByIdentifier(clean);
+    if (!user) {
+      return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
+    }
+    const fullName = [user.firstName, user.middleName, user.lastName].filter(Boolean).join(' ');
+    return res.json({
+      ok: true,
+      account: {
+        username: user.username,
+        vzMail: user.vzMail,
+        maskedEmail: maskEmail(user.primaryEmail),
+        maskedPhone: user.phoneNumber ? maskPhone(user.phoneNumber) : null,
+        phoneChannel: user.phoneChannel,
+        fullName,
+        passwordEnabled: user.passwordEnabled,
+        hasPasskey: user.passkeys.length > 0,
+        hasPhone: user.phoneVerified && Boolean(user.phoneNumber),
+        hasRecoveryPhrase: user.recoveryPhraseEnabled,
+        enabled2faMethods: getEnabled2faMethods(user),
+      },
+    });
+  });
+
+  // ==========================================================================
+  // Registration Flow (Step 3: External Email OTP -> Step 4: Username -> Complete)
+  // ==========================================================================
+  app.get('/api/auth/username/check', (req, res) => {
+    const raw = String(req.query.username ?? '');
+    const check = validateUsername(raw);
+    if (!check.valid) {
+      return res.json({
+        available: false,
+        reason: check.reason,
+        normalized: check.normalized,
+        vzMail: check.vzMail,
+      });
+    }
+    const taken = Array.from(usersById.values()).some((u) => u.username === check.normalized);
+    return res.json({
+      available: !taken,
+      reason: taken ? 'TAKEN' : undefined,
+      normalized: check.normalized,
+      vzMail: check.vzMail,
+    });
+  });
+
+  app.post('/api/auth/username/suggestions', (req, res) => {
+    const { firstName, middleName, lastName } = req.body as {
+      firstName?: string;
+      middleName?: string;
+      lastName?: string;
+    };
+    const base = generateUsernameSuggestions(firstName ?? '', middleName ?? '', lastName ?? '');
+    const available = base.filter(
+      (candidate) => !Array.from(usersById.values()).some((u) => u.username === candidate)
+    );
+    return res.json({
+      suggestions: available.map((u) => ({
+        username: u,
+        vzMail: `${u}@${VZ_MAIL_DOMAIN}`,
+      })),
+    });
+  });
+
+  app.post('/api/auth/register/email-otp/send', (req, res) => {
+    const { email } = req.body as { email?: string };
+    const check = isValidExternalEmail(email);
+    if (!check.valid) {
+      return res.status(400).json({ ok: false, error: check.reason });
+    }
+    const ip = req.ip || 'local';
+    if (!checkRateLimitLocal(`reg_otp:${ip}:${check.normalized}`, 10, 600_000)) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+    const exists = Array.from(usersById.values()).some((u) => u.primaryEmail === check.normalized);
+    if (exists) {
+      return res.status(409).json({ ok: false, error: 'EMAIL_ALREADY_REGISTERED' });
+    }
+
+    const code = generateOtp6();
+    regEmailOtps.set(check.normalized, {
+      codeHash: sha256(code),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      attempts: 0,
+    });
+
+    return res.json({
+      ok: true,
+      email: check.normalized,
+      ...(!IS_PROD && !HAS_OUTBOUND_MAIL ? { previewCode: code } : {}),
+    });
+  });
+
+  app.post('/api/auth/register/email-otp/verify', (req, res) => {
+    const { email, code } = req.body as { email?: string; code?: string };
+    const check = isValidExternalEmail(email);
+    if (!check.valid || !code?.trim()) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+    const rec = regEmailOtps.get(check.normalized);
+    if (!rec || rec.expiresAt < Date.now()) {
+      regEmailOtps.delete(check.normalized);
+      return res.status(400).json({ ok: false, error: 'CODE_EXPIRED' });
+    }
+    if (rec.attempts >= 5) {
+      regEmailOtps.delete(check.normalized);
+      return res.status(429).json({ ok: false, error: 'TOO_MANY_ATTEMPTS' });
+    }
+    if (!constantTimeEqualString(sha256(code.trim()), rec.codeHash)) {
+      rec.attempts += 1;
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+
+    regEmailOtps.delete(check.normalized);
+    const token = crypto.randomBytes(24).toString('base64url');
+    regVerifiedEmails.set(token, {
+      email: check.normalized,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+    });
+
+    const suggestedPhrase = generateRecoveryPhrase();
+    return res.json({
+      ok: true,
+      emailVerificationToken: token,
+      recoveryPhrasePreview: suggestedPhrase,
+    });
+  });
+
+  app.post('/api/auth/register/complete', (req, res) => {
+    const body = req.body as {
+      emailVerificationToken?: string;
+      firstName?: string;
+      middleName?: string;
+      lastName?: string;
+      birthPlace?: string;
+      birthDay?: number;
+      birthMonth?: number;
+      birthYear?: number;
+      gender?: GenderOption;
+      customGender?: string;
+      accountType?: AccountType;
+      username?: string;
+      password?: string;
+      recoveryPhraseWords?: string[];
+      enableRecoveryPhrase?: boolean;
+    };
+
+    if (!body.emailVerificationToken) {
+      return res.status(400).json({ ok: false, error: 'EMAIL_NOT_VERIFIED' });
+    }
+    const verified = regVerifiedEmails.get(body.emailVerificationToken);
+    if (!verified || verified.expiresAt < Date.now()) {
+      return res.status(400).json({ ok: false, error: 'EMAIL_VERIFICATION_EXPIRED' });
+    }
+
+    const firstName = (body.firstName ?? '').trim();
+    if (!firstName) {
+      return res.status(400).json({ ok: false, error: 'FIRST_NAME_REQUIRED' });
+    }
+
+    const dob = validateBirthDate(
+      Number(body.birthDay),
+      Number(body.birthMonth),
+      Number(body.birthYear)
+    );
+    if (!dob.valid) {
+      return res.status(400).json({ ok: false, error: dob.reason });
+    }
+
+    const usernameCheck = validateUsername(body.username);
+    if (!usernameCheck.valid) {
+      return res.status(400).json({ ok: false, error: usernameCheck.reason });
+    }
+    const duplicate = Array.from(usersById.values()).some(
+      (u) => u.username === usernameCheck.normalized || u.primaryEmail === verified.email
+    );
+    if (duplicate) {
+      return res.status(409).json({ ok: false, error: 'USERNAME_OR_EMAIL_TAKEN' });
+    }
+
+    const pwCheck = evaluatePasswordStrength(body.password ?? '');
+    if (!pwCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'WEAK_PASSWORD' });
+    }
+
+    const phraseWords =
+      body.enableRecoveryPhrase && Array.isArray(body.recoveryPhraseWords) && body.recoveryPhraseWords.length === 12
+        ? body.recoveryPhraseWords.map((w) => w.trim().toLowerCase())
+        : null;
+
+    const user: UserRecord = {
+      id: `vzu_${crypto.randomBytes(12).toString('base64url')}`,
+      username: usernameCheck.normalized,
+      vzMail: usernameCheck.vzMail,
+      primaryEmail: verified.email,
+      primaryEmailVerified: true,
+      firstName: firstName.slice(0, 64),
+      middleName: (body.middleName ?? '').trim().slice(0, 64),
+      lastName: (body.lastName ?? '').trim().slice(0, 64),
+      birthPlace: (body.birthPlace ?? '').trim().slice(0, 80),
+      birthDate: dob.isoDate,
+      gender:
+        body.gender === 'female' || body.gender === 'male' || body.gender === 'custom'
+          ? body.gender
+          : 'prefer_not_to_say',
+      customGender: body.gender === 'custom' ? (body.customGender ?? '').trim().slice(0, 64) : '',
+      accountType:
+        body.accountType === 'organization' || body.accountType === 'business'
+          ? body.accountType
+          : 'personal',
+      passwordHash: hashPasswordScrypt(body.password!),
+      passwordEnabled: true,
+      recoveryEmail: verified.email,
+      recoveryEmailVerified: false, // Can be enabled as 2FA recovery email explicitly
+      phoneNumber: null,
+      phoneChannel: 'telegram',
+      phoneVerified: false,
+      totpSecret: null,
+      totpEnabled: false,
+      recoveryPhraseWords: phraseWords,
+      recoveryPhraseEnabled: Boolean(phraseWords),
+      passkeys: [],
+      socialProviders: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    usersById.set(user.id, user);
+    regVerifiedEmails.delete(body.emailVerificationToken);
+
+    const token = issueSession(res, user, ['pwd', 'email_verified']);
+    return res.status(201).json({
+      ok: true,
+      token,
+      user: serializeUserPublic(user),
+    });
+  });
+
+  // ==========================================================================
+  // Login Flows: Password (+ 2FA if active), Passwordless (SKIPS 2FA!), Passkey, Social
+  // ==========================================================================
+  app.post('/api/auth/login/password', (req, res) => {
+    const { identifier, password } = req.body as { identifier?: string; password?: string };
+    const ip = req.ip || 'local';
+    if (!checkRateLimitLocal(`login_pw:${ip}`, 15, 300_000)) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+    const user = findUserByIdentifier(identifier ?? '');
+    if (!user) {
+      return res.status(401).json({ ok: false, error: 'INVALID_CREDENTIALS' });
+    }
+    if (!user.passwordEnabled || !user.passwordHash) {
+      return res.status(403).json({ ok: false, error: 'PASSWORD_DISABLED' });
+    }
+    if (!verifyPasswordScrypt(password ?? '', user.passwordHash)) {
+      return res.status(401).json({ ok: false, error: 'INVALID_CREDENTIALS' });
+    }
+
+    const policy = evaluateLogin2faPolicy({
+      authMethod: 'password',
+      enabled2faMethods: getEnabled2faMethods(user),
+    });
+
+    if (policy.requires2fa) {
+      const challengeToken = crypto.randomBytes(24).toString('base64url');
+      // Pick 3 random word indices (0..11) for 12-word phrase verification
+      const indices: number[] = [];
+      while (indices.length < 3) {
+        const idx = crypto.randomInt(0, 12);
+        if (!indices.includes(idx)) indices.push(idx);
+      }
+      indices.sort((a, b) => a - b);
+
+      mfaChallenges.set(challengeToken, {
+        userId: user.id,
+        availableMethods: policy.availableMethods,
+        phraseIndices: indices,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        attempts: 0,
+      });
+
+      return res.json({
+        ok: true,
+        requires2fa: true,
+        challengeToken,
+        availableMethods: policy.availableMethods,
+        phraseIndices: indices,
+        maskedRecoveryEmail: user.recoveryEmail ? maskEmail(user.recoveryEmail) : null,
+        maskedPhone: user.phoneNumber ? maskPhone(user.phoneNumber) : null,
+        phoneChannel: user.phoneChannel,
+      });
+    }
+
+    const token = issueSession(res, user, ['pwd']);
+    return res.json({
+      ok: true,
+      requires2fa: false,
+      token,
+      user: serializeUserPublic(user),
+    });
+  });
+
+  // Passwordless OTP Send (Email or Phone) -> Always skips 2FA!
+  app.post('/api/auth/login/passwordless/send', (req, res) => {
+    const { identifier, channel } = req.body as {
+      identifier?: string;
+      channel?: 'email' | PhoneChannel;
+    };
+    const user = findUserByIdentifier(identifier ?? '');
+    if (!user) return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
+
+    const code = generateOtp6();
+    const key = `pwdless:${user.id}`;
+    loginOtps.set(key, {
+      codeHash: sha256(code),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      attempts: 0,
+    });
+
+    const isPhone = channel === 'telegram' || channel === 'whatsapp' || channel === 'sms';
+    return res.json({
+      ok: true,
+      destination: isPhone && user.phoneNumber ? maskPhone(user.phoneNumber) : maskEmail(user.primaryEmail),
+      channel: channel || 'email',
+      ...(!IS_PROD && ((isPhone && !HAS_PHONE_API) || (!isPhone && !HAS_OUTBOUND_MAIL))
+        ? { previewCode: code }
+        : {}),
+    });
+  });
+
+  app.post('/api/auth/login/passwordless/verify', (req, res) => {
+    const { identifier, code } = req.body as { identifier?: string; code?: string };
+    const user = findUserByIdentifier(identifier ?? '');
+    if (!user || !code?.trim()) return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+
+    const key = `pwdless:${user.id}`;
+    const rec = loginOtps.get(key);
+    if (!rec || rec.expiresAt < Date.now()) {
+      loginOtps.delete(key);
+      return res.status(400).json({ ok: false, error: 'CODE_EXPIRED' });
+    }
+    if (rec.attempts >= 5) {
+      loginOtps.delete(key);
+      return res.status(429).json({ ok: false, error: 'TOO_MANY_ATTEMPTS' });
+    }
+    if (!constantTimeEqualString(sha256(code.trim()), rec.codeHash)) {
+      rec.attempts += 1;
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+
+    loginOtps.delete(key);
+    // Passwordless ALWAYS skips 2FA per policy
+    const policy = evaluateLogin2faPolicy({
+      authMethod: 'passwordless_email',
+      enabled2faMethods: getEnabled2faMethods(user),
+    });
+    const token = issueSession(res, user, ['pwdless']);
+    return res.json({
+      ok: true,
+      requires2fa: policy.requires2fa,
+      token,
+      user: serializeUserPublic(user),
+    });
+  });
+
+  // Passwordless Passkey Login -> Skips 2FA
+  app.post('/api/auth/login/passkey', (req, res) => {
+    const { identifier, credentialId } = req.body as {
+      identifier?: string;
+      credentialId?: string;
+    };
+    const user = identifier
+      ? findUserByIdentifier(identifier)
+      : Array.from(usersById.values()).find((u) =>
+          credentialId ? u.passkeys.some((p) => p.credentialId === credentialId) : u.passkeys.length > 0
+        );
+
+    if (!user || user.passkeys.length === 0) {
+      return res.status(404).json({ ok: false, error: 'PASSKEY_NOT_FOUND' });
+    }
+    const token = issueSession(res, user, ['passkey', 'pwdless']);
+    return res.json({
+      ok: true,
+      requires2fa: false,
+      token,
+      user: serializeUserPublic(user),
+    });
+  });
+
+  // Social Login preview fallback (all 13 external providers + Auth0)
+  app.post('/api/auth/login/social', (req, res) => {
+    const { provider, email, fullName } = req.body as {
+      provider?: string;
+      email?: string;
+      fullName?: string;
+    };
+    if (!provider || !isAnySocialProvider(provider)) {
+      return res.status(400).json({ ok: false, error: 'UNSUPPORTED_PROVIDER' });
+    }
+    const emailCheck = isValidExternalEmail(email);
+    if (!emailCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'INVALID_EMAIL' });
+    }
+
+    const user = upsertLocalSocialUser({
+      provider,
+      email: emailCheck.normalized,
+      fullName,
+    });
+    const token = issueSession(res, user, [`social_${provider}`]);
+    return res.json({
+      ok: true,
+      token,
+      user: serializeUserPublic(user),
+    });
+  });
+
+  // ==========================================================================
+  // 2FA Verification Endpoints (All 5 Methods!)
+  // ==========================================================================
+  app.post('/api/auth/2fa/send-otp', (req, res) => {
+    const { challengeToken, method, phoneChannel } = req.body as {
+      challengeToken?: string;
+      method?: 'recovery_email' | 'phone_otp';
+      phoneChannel?: PhoneChannel;
+    };
+    if (!challengeToken) return res.status(400).json({ ok: false, error: 'CHALLENGE_EXPIRED' });
+    const challenge = mfaChallenges.get(challengeToken);
+    if (!challenge || challenge.expiresAt < Date.now()) {
+      return res.status(400).json({ ok: false, error: 'CHALLENGE_EXPIRED' });
+    }
+    const user = usersById.get(challenge.userId);
+    if (!user) return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
+
+    const code = generateOtp6();
+    loginOtps.set(`mfa_otp:${challengeToken}:${method}`, {
+      codeHash: sha256(code),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      attempts: 0,
+    });
+
+    const isPhone = method === 'phone_otp';
+    return res.json({
+      ok: true,
+      channel: isPhone ? phoneChannel || user.phoneChannel : 'email',
+      destination: isPhone && user.phoneNumber
+        ? maskPhone(user.phoneNumber)
+        : maskEmail(user.recoveryEmail || user.primaryEmail),
+      ...(!IS_PROD && ((isPhone && !HAS_PHONE_API) || (!isPhone && !HAS_OUTBOUND_MAIL))
+        ? { previewCode: code }
+        : {}),
+    });
+  });
+
+  app.post('/api/auth/2fa/verify', async (req, res) => {
+    const { challengeToken, method, code, phraseAnswers } = req.body as {
+      challengeToken?: string;
+      method?: TwoFactorMethodType;
+      code?: string;
+      phraseAnswers?: Array<{ index: number; word: string }>;
+    };
+    if (!challengeToken || !method) {
+      return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+    }
+    const challenge = mfaChallenges.get(challengeToken);
+    if (!challenge || challenge.expiresAt < Date.now()) {
+      mfaChallenges.delete(challengeToken);
+      return res.status(400).json({ ok: false, error: 'CHALLENGE_EXPIRED' });
+    }
+    if (challenge.attempts >= 6) {
+      mfaChallenges.delete(challengeToken);
+      return res.status(429).json({ ok: false, error: 'TOO_MANY_ATTEMPTS' });
+    }
+    const user = usersById.get(challenge.userId);
+    if (!user) return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
+
+    let verified = false;
+    if (method === 'totp') {
+      if (user.totpSecret && code) {
+        verified = await verifyTotpCode(user.totpSecret, code);
+      }
+    } else if (method === 'recovery_email' || method === 'phone_otp') {
+      const otpKey = `mfa_otp:${challengeToken}:${method}`;
+      const rec = loginOtps.get(otpKey);
+      if (rec && rec.expiresAt >= Date.now() && code) {
+        verified = constantTimeEqualString(sha256(code.trim()), rec.codeHash);
+        if (verified) loginOtps.delete(otpKey);
+      }
+    } else if (method === 'recovery_phrase') {
+      if (user.recoveryPhraseWords && Array.isArray(phraseAnswers)) {
+        verified = verifyRecoveryPhraseWords(user.recoveryPhraseWords, phraseAnswers);
+      }
+    } else if (method === 'passkey') {
+      verified = user.passkeys.length > 0;
+    }
+
+    if (!verified) {
+      challenge.attempts += 1;
+      return res.status(401).json({ ok: false, error: 'INVALID_CODE' });
+    }
+
+    mfaChallenges.delete(challengeToken);
+    const token = issueSession(res, user, ['pwd', method]);
+    return res.json({
+      ok: true,
+      token,
+      user: serializeUserPublic(user),
+    });
+  });
+
+  // Account Recovery (Forgot email/username or 12-word phrase)
+  app.post('/api/auth/recover', (req, res) => {
+    const { recoveryEmail, phrase } = req.body as {
+      recoveryEmail?: string;
+      phrase?: string;
+    };
+    if (recoveryEmail) {
+      const clean = recoveryEmail.trim().toLowerCase();
+      const found = Array.from(usersById.values()).find(
+        (u) => u.primaryEmail === clean || u.recoveryEmail === clean
+      );
+      if (!found) return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
+      return res.json({
+        ok: true,
+        username: found.username,
+        vzMail: found.vzMail,
+      });
+    }
+    if (phrase) {
+      const normalized = normalizeRecoveryPhrase(phrase);
+      const found = Array.from(usersById.values()).find(
+        (u) =>
+          u.recoveryPhraseWords &&
+          constantTimeEqualString(normalizeRecoveryPhrase(u.recoveryPhraseWords), normalized)
+      );
+      if (!found) return res.status(404).json({ ok: false, error: 'PHRASE_NOT_FOUND' });
+      const token = issueSession(res, found, ['recovery_phrase']);
+      return res.json({
+        ok: true,
+        recovered: true,
+        token,
+        user: serializeUserPublic(found),
+      });
+    }
+    return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+  });
+
+  // ==========================================================================
+  // Sign-In & 2FA Management API (mirrors myaccount.vz.gay Service Binding API)
+  // ==========================================================================
+  app.post('/api/account/security/password-toggle', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const { enabled } = req.body as { enabled?: boolean };
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+    }
+    if (!enabled && !auth.user.primaryEmailVerified && auth.user.passkeys.length === 0) {
+      return res.status(400).json({ ok: false, error: 'NEED_ALTERNATIVE_SIGNIN' });
+    }
+    auth.user.passwordEnabled = enabled;
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+  });
+
+  app.post('/api/account/security/totp/setup', async (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+
+    const secret = generateBase32Secret(20);
+    pendingTotpSetups.set(auth.user.id, { secret, expiresAt: Date.now() + 15 * 60 * 1000 });
+    const otpauthUri = buildTotpOtpauthUri({
+      accountLabel: auth.user.vzMail,
+      secret,
+      issuer: 'VZ Accounts',
+    });
+    const currentPreviewCode = !IS_PROD ? await generateTotpCode(secret) : undefined;
+    return res.json({
+      ok: true,
+      secret,
+      otpauthUri,
+      ...(currentPreviewCode ? { previewCode: currentPreviewCode } : {}),
+    });
+  });
+
+  app.post('/api/account/security/totp/confirm', async (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+
+    const { code } = req.body as { code?: string };
+    const pending = pendingTotpSetups.get(auth.user.id);
+    if (!pending || pending.expiresAt < Date.now()) {
+      return res.status(400).json({ ok: false, error: 'SETUP_EXPIRED' });
+    }
+    const valid = await verifyTotpCode(pending.secret, code ?? '');
+    if (!valid) return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+
+    auth.user.totpSecret = pending.secret;
+    auth.user.totpEnabled = true;
+    pendingTotpSetups.delete(auth.user.id);
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+  });
+
+  app.delete('/api/account/security/totp', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    auth.user.totpSecret = null;
+    auth.user.totpEnabled = false;
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+  });
+
+  app.post('/api/account/security/recovery-email', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const { email, enabled } = req.body as { email?: string; enabled?: boolean };
+    if (enabled === false) {
+      auth.user.recoveryEmailVerified = false;
+      return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+    }
+    const target = email ? email.trim().toLowerCase() : auth.user.primaryEmail;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(target)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_EMAIL' });
+    }
+    auth.user.recoveryEmail = target;
+    auth.user.recoveryEmailVerified = true;
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+  });
+
+  app.post('/api/account/security/recovery-phrase', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const { action } = req.body as { action?: 'generate' | 'disable' };
+    if (action === 'disable') {
+      auth.user.recoveryPhraseEnabled = false;
+      auth.user.recoveryPhraseWords = null;
+      return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+    }
+    const words = generateRecoveryPhrase();
+    auth.user.recoveryPhraseWords = words;
+    auth.user.recoveryPhraseEnabled = true;
+    return res.json({ ok: true, words, user: serializeUserPublic(auth.user) });
+  });
+
+  app.post('/api/account/security/passkey', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const { label, credentialId } = req.body as { label?: string; credentialId?: string };
+    const record: PasskeyRecord = {
+      id: `pk_${crypto.randomBytes(8).toString('base64url')}`,
+      label: (label || 'Kunci Sandi Perangkat').trim().slice(0, 48),
+      credentialId: credentialId || `cred_${crypto.randomBytes(16).toString('base64url')}`,
+      createdAt: new Date().toISOString(),
+    };
+    auth.user.passkeys.push(record);
+    return res.json({ ok: true, passkey: record, user: serializeUserPublic(auth.user) });
+  });
+
+  app.delete('/api/account/security/passkey/:id', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    auth.user.passkeys = auth.user.passkeys.filter((p) => p.id !== req.params.id);
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+  });
+
+  app.post('/api/account/security/phone/send', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const { phone, channel } = req.body as { phone?: string; channel?: PhoneChannel };
+    const check = validatePhoneNumber(phone ?? '');
+    if (!check.valid) return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
+    const safeChannel: PhoneChannel =
+      channel === 'whatsapp' || channel === 'sms' ? channel : 'telegram';
+    const code = generateOtp6();
+    pendingPhoneSetups.set(auth.user.id, {
+      phone: check.normalized,
+      channel: safeChannel,
+      codeHash: sha256(code),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return res.json({
+      ok: true,
+      phone: check.normalized,
+      channel: safeChannel,
+      ...(!IS_PROD && !HAS_PHONE_API ? { previewCode: code } : {}),
+    });
+  });
+
+  app.post('/api/account/security/phone/confirm', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const { code } = req.body as { code?: string };
+    const pending = pendingPhoneSetups.get(auth.user.id);
+    if (!pending || pending.expiresAt < Date.now()) {
+      return res.status(400).json({ ok: false, error: 'CODE_EXPIRED' });
+    }
+    if (!code || !constantTimeEqualString(sha256(code.trim()), pending.codeHash)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+    auth.user.phoneNumber = pending.phone;
+    auth.user.phoneChannel = pending.channel;
+    auth.user.phoneVerified = true;
+    pendingPhoneSetups.delete(auth.user.id);
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+  });
+
+  app.delete('/api/account/security/phone', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    auth.user.phoneNumber = null;
+    auth.user.phoneVerified = false;
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+  });
+
+  // ==========================================================================
+  // OAuth 2.1 / OIDC Consent & Token Exchange
+  // ==========================================================================
+  app.get('/api/oauth/client', (req, res) => {
+    const clientId = String(req.query.client_id ?? '');
+    const redirectUri = String(req.query.redirect_uri ?? '');
+    const check = validateOAuthRedirect(clientId, redirectUri, VZ_ECOSYSTEM_OAUTH_CLIENTS);
+    if (!check.valid || !check.client) {
+      return res.status(400).json({ ok: false, error: check.reason });
+    }
+    return res.json({
+      ok: true,
+      client: {
+        clientId: check.client.clientId,
+        name: check.client.name,
+        domain: check.client.domain,
+        description: check.client.description,
+        firstParty: check.client.firstParty,
+      },
+    });
+  });
+
+  app.post('/api/oauth/consent', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+
+    const { clientId, redirectUri, scope, state, codeChallenge, nonce, approve } = req.body as {
+      clientId?: string;
+      redirectUri?: string;
+      scope?: string;
+      state?: string;
+      codeChallenge?: string;
+      nonce?: string;
+      approve?: boolean;
+    };
+
+    const check = validateOAuthRedirect(clientId ?? '', redirectUri ?? '', VZ_ECOSYSTEM_OAUTH_CLIENTS);
+    if (!check.valid) {
+      return res.status(400).json({ ok: false, error: check.reason });
+    }
+
+    const targetUrl = new URL(redirectUri!);
+    if (!approve) {
+      targetUrl.searchParams.set('error', 'access_denied');
+      if (state) targetUrl.searchParams.set('state', state);
+      return res.json({ ok: true, redirectUrl: targetUrl.toString() });
+    }
+
+    const code = crypto.randomBytes(24).toString('base64url');
+    oauthCodes.set(code, {
+      userId: auth.user.id,
+      clientId: clientId!,
+      redirectUri: redirectUri!,
+      scope: scope || 'openid profile email',
+      codeChallenge,
+      nonce,
+      expiresAt: Date.now() + 60_000,
+    });
+
+    targetUrl.searchParams.set('code', code);
+    if (state) targetUrl.searchParams.set('state', state);
+    return res.json({ ok: true, code, redirectUrl: targetUrl.toString() });
+  });
+
+  app.post('/oauth/token', async (req, res) => {
+    const { grant_type, code, client_id, redirect_uri, code_verifier } = req.body as Record<
+      string,
+      string
+    >;
+    if (grant_type !== 'authorization_code' || !code || !client_id || !redirect_uri) {
+      return res.status(400).json({ error: 'invalid_request' });
+    }
+    const stored = oauthCodes.get(code);
+    oauthCodes.delete(code);
+    if (
+      !stored ||
+      stored.expiresAt < Date.now() ||
+      stored.clientId !== client_id ||
+      stored.redirectUri !== redirect_uri
+    ) {
+      return res.status(400).json({ error: 'invalid_grant' });
+    }
+    if (stored.codeChallenge) {
+      const ok = await verifyPkceS256(code_verifier ?? '', stored.codeChallenge);
+      if (!ok) return res.status(400).json({ error: 'invalid_grant' });
+    }
+    const user = usersById.get(stored.userId);
+    if (!user) return res.status(400).json({ error: 'invalid_grant' });
+
+    const now = Math.floor(Date.now() / 1000);
+    const issuer = process.env.APP_URL || `http://localhost:${PORT}`;
+    const fullName = [user.firstName, user.middleName, user.lastName].filter(Boolean).join(' ');
+    const idToken = await signOidcJwt({
+      iss: issuer,
+      sub: user.id,
+      aud: client_id,
+      iat: now,
+      exp: now + 3600,
+      ...(stored.nonce ? { nonce: stored.nonce } : {}),
+      preferred_username: user.username,
+      name: fullName,
+      given_name: user.firstName,
+      middle_name: user.middleName || undefined,
+      family_name: user.lastName || undefined,
+      email: user.primaryEmail,
+      email_verified: user.primaryEmailVerified,
+      vz_mail: user.vzMail,
+    });
+    const accessToken = await signOidcJwt({
+      iss: issuer,
+      sub: user.id,
+      aud: client_id,
+      scope: stored.scope,
+      iat: now,
+      exp: now + 3600,
+    });
+    oauthAccessTokens.set(sha256(accessToken), {
+      userId: user.id,
+      clientId: client_id,
+      scope: stored.scope,
+      expiresAt: Date.now() + 3600_000,
+    });
+
+    return res.json({
+      token_type: 'Bearer',
+      expires_in: 3600,
+      access_token: accessToken,
+      id_token: idToken,
+      scope: stored.scope,
+    });
+  });
+
+  app.get('/oauth/userinfo', (req, res) => {
+    const token = extractSessionToken(req);
+    if (!token) return res.status(401).json({ error: 'invalid_token' });
+    const record = oauthAccessTokens.get(sha256(token));
+    if (!record || record.expiresAt < Date.now()) {
+      return res.status(401).json({ error: 'invalid_token' });
+    }
+    const user = usersById.get(record.userId);
+    if (!user) return res.status(401).json({ error: 'invalid_token' });
+    return res.json({
+      sub: user.id,
+      preferred_username: user.username,
+      name: [user.firstName, user.middleName, user.lastName].filter(Boolean).join(' '),
+      given_name: user.firstName,
+      middle_name: user.middleName || undefined,
+      family_name: user.lastName || undefined,
+      email: user.primaryEmail,
+      email_verified: user.primaryEmailVerified,
+      vz_mail: user.vzMail,
+      birthdate: user.birthDate,
+      gender: user.gender,
+    });
+  });
+
+  // ==========================================================================
+  // Vite Middleware (dev) or Static Dist (production)
+  // ==========================================================================
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`VZ Accounts server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+createServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

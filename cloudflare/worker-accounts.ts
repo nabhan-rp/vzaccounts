@@ -1,0 +1,1446 @@
+/**
+ * Production Cloudflare Worker for VZ Accounts (accounts.vz.gay)
+ *
+ * Architecture:
+ * - Isolated D1 (`AUTH_DB`) for permanent identity, 2FA methods, social links, & OIDC clients
+ * - Cloudflare KV (`SESSION_KV`) for high-throughput sessions, OTPs, PKCE auth codes, & rate limits
+ * - Cloudflare Workers Service Bindings:
+ *   - `VZMAIL`: provisions @imy.li onboarding transit & dispatches outbound verification emails
+ *   - `VZDASHBOARD` (myaccount.vz.gay): prepared RPC/fetch bridge for Microsoft My Sign-Ins style management
+ *   - `VZPROFILE` (profile.vz.gay): prepared RPC/fetch bridge for public profile identity sync
+ * - Full OIDC 1.0 + OAuth 2.1 PKCE Provider (`/.well-known/openid-configuration`, `/oauth/*`)
+ * - Social Login: Google OAuth 2.0 + Legacy Auth0 OIDC Social Bridge
+ * - Free-Tier Phone 2FA Channels: Telegram Bot API, WhatsApp Cloud API, & configurable SMS gateway
+ */
+
+import type {
+  CfD1Database,
+  CfExecutionContext,
+  CfFetcher,
+  CfKVNamespace,
+  CfR2Bucket,
+  CfScheduledController,
+  CfSendEmail,
+} from './cf-types';
+import {
+  VZ_ECOSYSTEM_OAUTH_CLIENTS,
+  base64UrlEncode,
+  buildTotpOtpauthUri,
+  constantTimeEqualString,
+  evaluateLogin2faPolicy,
+  evaluatePasswordStrength,
+  generateBase32Secret,
+  generateRecoveryPhrase,
+  isValidExternalEmail,
+  normalizeRecoveryPhrase,
+  sanitizeUsername,
+  validateBirthDate,
+  validateOAuthRedirect,
+  validatePhoneNumber,
+  validateUsername,
+  verifyPkceS256,
+  verifyTotpCode,
+  type PhoneChannel,
+  type TwoFactorMethodType,
+} from '../src/lib/authCore';
+import {
+  buildProviderAuthorizeUrl,
+  exchangeProviderCodeForProfile,
+  getProviderCredentials,
+  getSocialConfigStatus,
+  isOAuthSocialProvider,
+  type OAuthSocialProvider,
+  type SocialEnvSource,
+  type SocialProvider,
+} from '../src/lib/socialOAuth';
+
+export interface Env extends SocialEnvSource {
+  ASSETS: CfFetcher;
+  AUTH_DB: CfD1Database;
+  SESSION_KV: CfKVNamespace;
+  SEND_EMAIL: CfSendEmail;
+  AVATARS_R2?: CfR2Bucket;
+
+  // Workers Service Bindings
+  // VZMAIL is strictly for `@imy.li` user mailbox onboarding (not verification email dispatch)
+  VZMAIL?: CfFetcher;
+  VZDASHBOARD?: CfFetcher;
+  VZPROFILE?: CfFetcher;
+
+  // Public Vars
+  APP_URL: string;
+  PRIMARY_MAIL_DOMAIN: string;
+  VZ_PORTAL_URL: string;
+  VZ_MAIL_URL: string;
+  VZ_DASHBOARD_URL: string;
+  VZ_PROFILE_URL: string;
+  MAIL_FROM?: string;
+
+  // Core & Messaging Secrets (OAuth provider secrets inherited from SocialEnvSource)
+  SESSION_SECRET?: string;
+  OIDC_PRIVATE_JWK?: string;
+  INTERNAL_RPC_SECRET?: string;
+  TURNSTILE_SECRET_KEY?: string;
+  AUTH0_CLIENT_SECRET?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  WHATSAPP_CLOUD_TOKEN?: string;
+  WHATSAPP_PHONE_NUMBER_ID?: string;
+  SMS_GATEWAY_URL?: string;
+  SMS_GATEWAY_API_KEY?: string;
+}
+
+async function derivePkceChallenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
+function buildOAuthPopupCallbackResponse(
+  issuer: string,
+  provider: OAuthSocialProvider,
+  sessionToken?: string,
+  errorCode?: string
+): Response {
+  const safeProvider = provider;
+  const safeError = errorCode ? errorCode.replace(/[^a-zA-Z0-9_]/g, '') : '';
+  const payloadJson = safeError
+    ? JSON.stringify({ type: 'VZ_OAUTH_ERROR', provider: safeProvider, error: safeError })
+    : JSON.stringify({ type: 'VZ_OAUTH_SUCCESS', provider: safeProvider });
+  const fallbackUrl = safeError ? `${issuer}/?error=${encodeURIComponent(safeError)}` : `${issuer}/`;
+
+  const html = `<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><title>Akun VZ</title></head>
+<body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#F0F4F9;color:#1F1F1F;margin:0;">
+  <p style="font-size:14px;">${safeError ? 'Gagal menyelesaikan proses masuk.' : 'Berhasil masuk. Mengalihkan ke Akun VZ...'}</p>
+  <script>
+    (function () {
+      var payload = ${payloadJson};
+      if (window.opener && !window.opener.closed) {
+        try {
+          window.opener.postMessage(payload, window.location.origin);
+        } catch (e) {}
+        window.close();
+      } else {
+        window.location.replace(${JSON.stringify(fallbackUrl)});
+      }
+    })();
+  </script>
+</body>
+</html>`;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS,
+  };
+  if (sessionToken) {
+    headers['Set-Cookie'] = buildSessionCookie(sessionToken);
+  }
+  return new Response(html, { status: 200, headers });
+}
+
+async function upsertSocialUserAndIssueSession(
+  env: Env,
+  ctx: CfExecutionContext,
+  params: {
+    provider: SocialProvider;
+    providerSub: string;
+    email: string;
+    firstName?: string;
+    lastName?: string;
+    preferredHandle?: string;
+  }
+): Promise<{
+  sessionToken: string;
+  user: {
+    id: string;
+    username: string;
+    vzMail: string;
+    primaryEmail: string;
+    firstName: string;
+    lastName: string;
+  };
+}> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+
+  // 1. Check existing social_identities link first
+  let user = await env.AUTH_DB.prepare(
+    `SELECT u.id, u.username, u.vz_mail, u.primary_email, u.first_name, u.last_name
+     FROM social_identities s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.provider = ? AND s.provider_sub = ? LIMIT 1`
+  )
+    .bind(params.provider, params.providerSub)
+    .first<{
+      id: string;
+      username: string;
+      vz_mail: string;
+      primary_email: string;
+      first_name: string;
+      last_name: string | null;
+    }>();
+
+  // 2. Otherwise match by verified primary email
+  if (!user) {
+    user = await env.AUTH_DB.prepare(
+      `SELECT id, username, vz_mail, primary_email, first_name, last_name
+       FROM users WHERE primary_email = ? LIMIT 1`
+    )
+      .bind(normalizedEmail)
+      .first<{
+        id: string;
+        username: string;
+        vz_mail: string;
+        primary_email: string;
+        first_name: string;
+        last_name: string | null;
+      }>();
+  }
+
+  // 3. Provision a fresh VZ Account if not found
+  if (!user) {
+    const rawHandle = sanitizeUsername(
+      params.preferredHandle || normalizedEmail.split('@')[0] || 'vzuser'
+    ).replace(/[^a-z0-9._-]/g, '');
+    let candidate = validateUsername(rawHandle).valid ? rawHandle : `vz${generateNumericOtp(6)}`;
+    const existingHandle = await env.AUTH_DB.prepare(
+      `SELECT id FROM users WHERE username = ? LIMIT 1`
+    )
+      .bind(candidate)
+      .first();
+    if (existingHandle) {
+      candidate = `${candidate.slice(0, 24)}${generateNumericOtp(4)}`;
+    }
+    const userId = `vzu_${randomToken(16)}`;
+    const vzMail = `${candidate}@${env.PRIMARY_MAIL_DOMAIN || 'imy.li'}`;
+    const firstName = (params.firstName || candidate).trim().slice(0, 64) || candidate;
+    const lastName = params.lastName?.trim().slice(0, 64) || null;
+
+    await env.AUTH_DB.prepare(
+      `INSERT INTO users (
+        id, username, vz_mail, primary_email, primary_email_verified,
+        first_name, last_name, birth_date, gender, account_type,
+        password_enabled, recovery_email, recovery_email_verified
+      ) VALUES (?, ?, ?, ?, 1, ?, ?, '2000-01-01', 'prefer_not_to_say', 'personal', 0, ?, 1)`
+    )
+      .bind(userId, candidate, vzMail, normalizedEmail, firstName, lastName, normalizedEmail)
+      .run();
+
+    user = {
+      id: userId,
+      username: candidate,
+      vz_mail: vzMail,
+      primary_email: normalizedEmail,
+      first_name: firstName,
+      last_name: lastName,
+    };
+    ctx.waitUntil(notifyVzMailProvision(env, candidate));
+  }
+
+  await env.AUTH_DB.prepare(
+    `INSERT OR IGNORE INTO social_identities (id, user_id, provider, provider_sub, provider_email)
+     VALUES (?, ?, ?, ?, ?)`
+  )
+    .bind(`soc_${randomToken(12)}`, user.id, params.provider, params.providerSub, normalizedEmail)
+    .run();
+
+  const sessionToken = randomToken(32);
+  await env.SESSION_KV.put(
+    `sess:${await sha256Hex(sessionToken)}`,
+    JSON.stringify({
+      userId: user.id,
+      username: user.username,
+      vzMail: user.vz_mail,
+      amr: [`social_${params.provider}`],
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 1000 * 60 * 60 * 24 * 14,
+    }),
+    { expirationTtl: 60 * 60 * 24 * 14 }
+  );
+
+  return {
+    sessionToken,
+    user: {
+      id: user.id,
+      username: user.username,
+      vzMail: user.vz_mail,
+      primaryEmail: user.primary_email,
+      firstName: user.first_name,
+      lastName: user.last_name || '',
+    },
+  };
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Robots-Tag': 'noindex, nofollow',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...SECURITY_HEADERS,
+      ...(extraHeaders ?? {}),
+    },
+  });
+}
+
+function randomToken(byteLength = 32): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
+  return base64UrlEncode(bytes);
+}
+
+function generateNumericOtp(digits = 6): string {
+  const arr = crypto.getRandomValues(new Uint32Array(1));
+  return String(arr[0] % 10 ** digits).padStart(digits, '0');
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function hashPasswordWorker(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    key,
+    256
+  );
+  return `pbkdf2_sha256$100000$${base64UrlEncode(salt)}$${base64UrlEncode(new Uint8Array(derived))}`;
+}
+
+async function verifyPasswordWorker(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 10000) return false;
+  const salt = Uint8Array.from(atob(parts[2].replace(/-/g, '+').replace(/_/g, '/')), (c) =>
+    c.charCodeAt(0)
+  );
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    key,
+    256
+  );
+  const computed = base64UrlEncode(new Uint8Array(derived));
+  return constantTimeEqualString(computed, parts[3]);
+}
+
+async function checkRateLimit(
+  kv: CfKVNamespace,
+  key: string,
+  maxRequests: number,
+  windowSeconds: number
+): Promise<boolean> {
+  const rlKey = `rl:${key}`;
+  const currentRaw = await kv.get(rlKey);
+  const current = currentRaw ? Number(currentRaw) : 0;
+  if (current >= maxRequests) return false;
+  await kv.put(rlKey, String(current + 1), { expirationTtl: windowSeconds });
+  return true;
+}
+
+async function verifyTurnstile(env: Env, token: string | undefined, ip: string | null): Promise<boolean> {
+  if (!env.TURNSTILE_SECRET_KEY) return true;
+  if (!token) return false;
+  const form = new URLSearchParams();
+  form.set('secret', env.TURNSTILE_SECRET_KEY);
+  form.set('response', token);
+  if (ip) form.set('remoteip', ip);
+  const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    body: form,
+  });
+  if (!resp.ok) return false;
+  const parsed = (await resp.json()) as { success?: boolean };
+  return parsed.success === true;
+}
+
+const DEFAULT_SECURITY_MAIL_FROM = 'security@noreply.vz.gay';
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Dispatches transactional verification & security emails exclusively through
+ * Cloudflare Email Sending (`env.SEND_EMAIL` on Workers Paid) using `security@noreply.vz.gay`.
+ * Keeps apex `vz.gay` free for Spaceship registrar mailbox and `@imy.li` strictly for user mailboxes.
+ */
+async function dispatchVerificationEmail(
+  env: Env,
+  toEmail: string,
+  subject: string,
+  textBody: string,
+  otpCode?: string
+): Promise<boolean> {
+  if (!env.SEND_EMAIL) return false;
+  const from = env.MAIL_FROM || DEFAULT_SECURITY_MAIL_FROM;
+  const safeBody = escapeHtml(textBody).replace(/\n/g, '<br/>');
+  const htmlBody = `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F0F4F9;padding:24px;color:#1F1F1F;"><div style="max-width:520px;margin:0 auto;background:#FFFFFF;border-radius:16px;padding:28px;"><h2 style="margin:0 0 12px;font-size:20px;color:#1F1F1F;">${escapeHtml(subject)}</h2>${
+    otpCode
+      ? `<div style="margin:16px 0;padding:14px 18px;background:#F5F9FF;border:1px solid #D3E3FD;border-radius:10px;font-family:monospace;font-size:24px;font-weight:700;letter-spacing:6px;color:#0B57D0;text-align:center;">${escapeHtml(otpCode)}</div>`
+      : ''
+  }<p style="margin:0;font-size:14px;line-height:1.6;color:#444746;">${safeBody}</p><hr style="margin:20px 0;border:none;border-top:1px solid #E0E2E0;"/><p style="margin:0;font-size:12px;color:#747775;">Akun VZ · Email otomatis dari ${escapeHtml(from)}. Jangan balas pesan ini.</p></div></body></html>`;
+
+  try {
+    await env.SEND_EMAIL.send({
+      from,
+      to: toEmail,
+      subject,
+      text: textBody,
+      html: htmlBody,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function dispatchPhoneOtp(
+  env: Env,
+  channel: PhoneChannel,
+  destination: string,
+  code: string
+): Promise<boolean> {
+  const message = `Kode verifikasi Akun VZ Anda: ${code}. Berlaku 10 menit. Jangan bagikan kode ini kepada siapa pun.`;
+
+  if (channel === 'telegram' && env.TELEGRAM_BOT_TOKEN) {
+    const resp = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(env.TELEGRAM_BOT_TOKEN)}/sendMessage`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: destination, text: message }),
+      }
+    );
+    return resp.ok;
+  }
+
+  if (channel === 'whatsapp' && env.WHATSAPP_CLOUD_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID) {
+    const phoneDigits = destination.replace(/[^0-9]/g, '');
+    const resp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(env.WHATSAPP_PHONE_NUMBER_ID)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.WHATSAPP_CLOUD_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: phoneDigits,
+          type: 'text',
+          text: { body: message },
+        }),
+      }
+    );
+    return resp.ok;
+  }
+
+  if (channel === 'sms' && env.SMS_GATEWAY_URL && env.SMS_GATEWAY_API_KEY) {
+    const resp = await fetch(env.SMS_GATEWAY_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.SMS_GATEWAY_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ phone: destination, message, key: env.SMS_GATEWAY_API_KEY }),
+    });
+    return resp.ok;
+  }
+
+  return false;
+}
+
+async function notifyVzMailProvision(env: Env, username: string): Promise<void> {
+  if (!env.VZMAIL) return;
+  try {
+    await env.VZMAIL.fetch('https://mail.vz.gay/api/mail/seed-transit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username }),
+    });
+  } catch {
+    // Non-blocking best-effort onboarding trigger
+  }
+}
+
+type PublicJwkWithKid = JsonWebKey & { kid?: string };
+
+async function loadSigningKey(env: Env): Promise<{ privateKey: CryptoKey; publicJwk: PublicJwkWithKid }> {
+  if (env.OIDC_PRIVATE_JWK) {
+    const parsed = JSON.parse(env.OIDC_PRIVATE_JWK) as JsonWebKey;
+    const privateKey = await crypto.subtle.importKey(
+      'jwk',
+      parsed,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign']
+    );
+    const { d: _d, ...pub } = parsed;
+    return { privateKey, publicJwk: { ...pub, use: 'sig', alg: 'ES256', kid: 'vzaccounts-es256-1' } };
+  }
+  const generated = (await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  )) as CryptoKeyPair;
+  const publicJwk = (await crypto.subtle.exportKey('jwk', generated.publicKey)) as JsonWebKey;
+  return {
+    privateKey: generated.privateKey,
+    publicJwk: { ...publicJwk, use: 'sig', alg: 'ES256', kid: 'vzaccounts-es256-1' },
+  };
+}
+
+async function signJwtEs256(env: Env, payload: Record<string, unknown>): Promise<string> {
+  const { privateKey, publicJwk } = await loadSigningKey(env);
+  const header = { alg: 'ES256', typ: 'JWT', kid: publicJwk.kid ?? 'vzaccounts-es256-1' };
+  const enc = new TextEncoder();
+  const h64 = base64UrlEncode(enc.encode(JSON.stringify(header)));
+  const p64 = base64UrlEncode(enc.encode(JSON.stringify(payload)));
+  const signingInput = `${h64}.${p64}`;
+  const sig = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    privateKey,
+    enc.encode(signingInput)
+  );
+  return `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
+}
+
+interface SessionPayload {
+  userId: string;
+  username: string;
+  vzMail: string;
+  amr: string[];
+  createdAt: number;
+  expiresAt: number;
+}
+
+function readSessionToken(request: Request): string | null {
+  const authHeader = request.headers.get('Authorization');
+  if (authHeader?.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const cookieHeader = request.headers.get('Cookie') ?? '';
+  const match = cookieHeader.match(/(?:^|;\s*)vz_session=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function buildSessionCookie(token: string, maxAgeSeconds = 60 * 60 * 24 * 14): string {
+  return `vz_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+}
+
+function verifyInternalBindingAuth(request: Request, env: Env): boolean {
+  if (!env.INTERNAL_RPC_SECRET) return false;
+  const header = request.headers.get('X-VZ-Service-Secret') ?? '';
+  return constantTimeEqualString(header, env.INTERNAL_RPC_SECRET);
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: CfExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const issuer = (env.APP_URL || 'https://accounts.vz.gay').replace(/\/+$/, '');
+    const clientIp = request.headers.get('CF-Connecting-IP');
+
+    // ------------------------------------------------------------------------
+    // 1. OIDC Discovery & JWKS (Standards-compliant for 37+ VZ Services)
+    // ------------------------------------------------------------------------
+    if (path === '/.well-known/openid-configuration' && request.method === 'GET') {
+      return json({
+        issuer,
+        authorization_endpoint: `${issuer}/oauth/authorize`,
+        token_endpoint: `${issuer}/oauth/token`,
+        userinfo_endpoint: `${issuer}/oauth/userinfo`,
+        revocation_endpoint: `${issuer}/oauth/revoke`,
+        end_session_endpoint: `${issuer}/oauth/logout`,
+        jwks_uri: `${issuer}/.well-known/jwks.json`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        subject_types_supported: ['public'],
+        id_token_signing_alg_values_supported: ['ES256'],
+        scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
+        token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+        code_challenge_methods_supported: ['S256'],
+        claims_supported: [
+          'sub',
+          'preferred_username',
+          'name',
+          'given_name',
+          'middle_name',
+          'family_name',
+          'email',
+          'email_verified',
+          'vz_mail',
+          'birthdate',
+          'gender',
+        ],
+      });
+    }
+
+    if (path === '/.well-known/jwks.json' && request.method === 'GET') {
+      const { publicJwk } = await loadSigningKey(env);
+      return json({ keys: [publicJwk] }, 200, { 'Cache-Control': 'public, max-age=300' });
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Internal Service Binding Endpoints for myaccount.vz.gay & profile.vz.gay
+    //    (Mirrors Microsoft My Sign-Ins management over zero-latency CF Service Bindings)
+    // ------------------------------------------------------------------------
+    if (path.startsWith('/internal/')) {
+      if (!verifyInternalBindingAuth(request, env)) {
+        return json({ ok: false, error: 'UNAUTHORIZED' }, 401);
+      }
+
+      if (path === '/internal/v1/security/overview' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string };
+        if (!body.userId) return json({ ok: false, error: 'INVALID_USER' }, 400);
+        const user = await env.AUTH_DB.prepare(
+          `SELECT id, username, vz_mail, primary_email, primary_email_verified,
+                  password_enabled, recovery_email, recovery_email_verified,
+                  phone_number, phone_channel, phone_verified
+           FROM users WHERE id = ? LIMIT 1`
+        )
+          .bind(body.userId)
+          .first();
+        if (!user) return json({ ok: false, error: 'NOT_FOUND' }, 404);
+        const methods = await env.AUTH_DB.prepare(
+          `SELECT id, method_type, label, enabled, verified_at, created_at
+           FROM user_2fa_methods WHERE user_id = ?`
+        )
+          .bind(body.userId)
+          .all();
+        return json({ ok: true, user, methods: methods.results ?? [] });
+      }
+
+      if (path === '/internal/v1/security/password-toggle' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; enabled?: boolean };
+        if (!body.userId || typeof body.enabled !== 'boolean') {
+          return json({ ok: false, error: 'INVALID_REQUEST' }, 400);
+        }
+        await env.AUTH_DB.prepare(
+          `UPDATE users SET password_enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+        )
+          .bind(body.enabled ? 1 : 0, body.userId)
+          .run();
+        return json({ ok: true, passwordEnabled: body.enabled });
+      }
+
+      if (path === '/internal/v1/profile/public-core' && request.method === 'POST') {
+        const body = (await request.json()) as { username?: string };
+        const clean = sanitizeUsername(body.username);
+        if (!clean) return json({ ok: false, error: 'INVALID_USERNAME' }, 400);
+        const user = await env.AUTH_DB.prepare(
+          `SELECT id, username, first_name, middle_name, last_name, account_type, created_at
+           FROM users WHERE username = ? AND status = 'active' LIMIT 1`
+        )
+          .bind(clean)
+          .first();
+        if (!user) return json({ ok: false, error: 'NOT_FOUND' }, 404);
+        return json({ ok: true, profile: user });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. OAuth 2.1 Token & UserInfo Endpoints
+    // ------------------------------------------------------------------------
+    if (path === '/oauth/token' && request.method === 'POST') {
+      const contentType = request.headers.get('Content-Type') ?? '';
+      const params = contentType.includes('application/json')
+        ? ((await request.json()) as Record<string, string>)
+        : Object.fromEntries(new URLSearchParams(await request.text()).entries());
+
+      if (params.grant_type !== 'authorization_code') {
+        return json({ error: 'unsupported_grant_type' }, 400);
+      }
+      const code = params.code;
+      const clientId = params.client_id;
+      const redirectUri = params.redirect_uri;
+      const codeVerifier = params.code_verifier;
+
+      if (!code || !clientId || !redirectUri) {
+        return json({ error: 'invalid_request' }, 400);
+      }
+
+      const storedRaw = await env.SESSION_KV.get(`oauth_code:${code}`);
+      if (!storedRaw) {
+        return json({ error: 'invalid_grant' }, 400);
+      }
+      // Single-use authorization code
+      await env.SESSION_KV.delete(`oauth_code:${code}`);
+
+      const authCode = JSON.parse(storedRaw) as {
+        userId: string;
+        clientId: string;
+        redirectUri: string;
+        scope: string;
+        codeChallenge?: string;
+        nonce?: string;
+      };
+
+      if (authCode.clientId !== clientId || authCode.redirectUri !== redirectUri) {
+        return json({ error: 'invalid_grant' }, 400);
+      }
+
+      if (authCode.codeChallenge) {
+        const pkceOk = await verifyPkceS256(codeVerifier || '', authCode.codeChallenge);
+        if (!pkceOk) {
+          return json({ error: 'invalid_grant', error_description: 'PKCE verification failed' }, 400);
+        }
+      }
+
+      const user = await env.AUTH_DB.prepare(
+        `SELECT id, username, vz_mail, primary_email, primary_email_verified,
+                first_name, middle_name, last_name, birth_date, gender
+         FROM users WHERE id = ? LIMIT 1`
+      )
+        .bind(authCode.userId)
+        .first<Record<string, string | number | null>>();
+
+      if (!user) return json({ error: 'invalid_grant' }, 400);
+
+      const now = Math.floor(Date.now() / 1000);
+      const fullName = [user.first_name, user.middle_name, user.last_name]
+        .filter(Boolean)
+        .join(' ');
+
+      const idToken = await signJwtEs256(env, {
+        iss: issuer,
+        sub: user.id,
+        aud: clientId,
+        iat: now,
+        exp: now + 3600,
+        ...(authCode.nonce ? { nonce: authCode.nonce } : {}),
+        preferred_username: user.username,
+        name: fullName,
+        given_name: user.first_name,
+        middle_name: user.middle_name || undefined,
+        family_name: user.last_name || undefined,
+        email: user.primary_email,
+        email_verified: Boolean(user.primary_email_verified),
+        vz_mail: user.vz_mail,
+      });
+
+      const accessToken = await signJwtEs256(env, {
+        iss: issuer,
+        sub: user.id,
+        aud: clientId,
+        scope: authCode.scope,
+        iat: now,
+        exp: now + 3600,
+      });
+
+      await env.SESSION_KV.put(
+        `oauth_at:${await sha256Hex(accessToken)}`,
+        JSON.stringify({ userId: user.id, clientId, scope: authCode.scope }),
+        { expirationTtl: 3600 }
+      );
+
+      return json({
+        token_type: 'Bearer',
+        expires_in: 3600,
+        access_token: accessToken,
+        id_token: idToken,
+        scope: authCode.scope,
+      });
+    }
+
+    if (path === '/oauth/userinfo' && request.method === 'GET') {
+      const token = readSessionToken(request);
+      if (!token) return json({ error: 'invalid_token' }, 401);
+      const tokenMetaRaw = await env.SESSION_KV.get(`oauth_at:${await sha256Hex(token)}`);
+      if (!tokenMetaRaw) return json({ error: 'invalid_token' }, 401);
+      const { userId } = JSON.parse(tokenMetaRaw) as { userId: string };
+      const user = await env.AUTH_DB.prepare(
+        `SELECT id, username, vz_mail, primary_email, primary_email_verified,
+                first_name, middle_name, last_name, birth_date, gender
+         FROM users WHERE id = ? LIMIT 1`
+      )
+        .bind(userId)
+        .first<Record<string, string | number | null>>();
+      if (!user) return json({ error: 'invalid_token' }, 401);
+      return json({
+        sub: user.id,
+        preferred_username: user.username,
+        name: [user.first_name, user.middle_name, user.last_name].filter(Boolean).join(' '),
+        given_name: user.first_name,
+        middle_name: user.middle_name || undefined,
+        family_name: user.last_name || undefined,
+        email: user.primary_email,
+        email_verified: Boolean(user.primary_email_verified),
+        vz_mail: user.vz_mail,
+        birthdate: user.birth_date,
+        gender: user.gender,
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Core Public Auth API Routes (`/api/auth/*`)
+    // ------------------------------------------------------------------------
+    if (path === '/api/auth/social/config' && request.method === 'GET') {
+      return json(getSocialConfigStatus(env));
+    }
+
+    // Auth0 React SPA SDK token bridge (`POST /api/auth/social/auth0/bridge`)
+    // Strictly validates the Auth0 access token against the server-pinned legacy issuer.
+    if (path === '/api/auth/social/auth0/bridge' && request.method === 'POST') {
+      const body = (await request.json()) as { accessToken?: string };
+      if (!body.accessToken || typeof body.accessToken !== 'string') {
+        return json({ ok: false, error: 'SOCIAL_LOGIN_FAILED' }, 400);
+      }
+      const legacyIssuer = (env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay').replace(/\/+$/, '');
+      const userInfoResp = await fetch(`${legacyIssuer}/userinfo`, {
+        headers: { Authorization: `Bearer ${body.accessToken}` },
+      });
+      if (!userInfoResp.ok) {
+        return json({ ok: false, error: 'SOCIAL_LOGIN_FAILED' }, 401);
+      }
+      const profile = (await userInfoResp.json()) as {
+        sub?: string;
+        email?: string;
+        email_verified?: boolean;
+        given_name?: string;
+        family_name?: string;
+        name?: string;
+        nickname?: string;
+      };
+      if (!profile.sub || !profile.email || profile.email_verified !== true) {
+        return json({ ok: false, error: 'SOCIAL_EMAIL_UNVERIFIED' }, 403);
+      }
+      const result = await upsertSocialUserAndIssueSession(env, ctx, {
+        provider: 'auth0',
+        providerSub: profile.sub,
+        email: profile.email,
+        firstName: profile.given_name || profile.name,
+        lastName: profile.family_name,
+        preferredHandle: profile.nickname,
+      });
+      return json(
+        {
+          ok: true,
+          token: result.sessionToken,
+          user: {
+            id: result.user.id,
+            username: result.user.username,
+            vzMail: result.user.vzMail,
+            primaryEmail: result.user.primaryEmail,
+            primaryEmailVerified: true,
+            firstName: result.user.firstName,
+            middleName: '',
+            lastName: result.user.lastName,
+            fullName: [result.user.firstName, result.user.lastName].filter(Boolean).join(' '),
+            birthPlace: '',
+            birthDate: '2000-01-01',
+            gender: 'prefer_not_to_say',
+            customGender: '',
+            accountType: 'personal',
+            passwordEnabled: false,
+            recoveryEmail: result.user.primaryEmail,
+            recoveryEmailVerified: true,
+            phoneNumber: null,
+            phoneChannel: 'telegram',
+            phoneVerified: false,
+            totpEnabled: false,
+            recoveryPhraseEnabled: false,
+            passkeys: [],
+            enabled2faMethods: [],
+            socialProviders: [
+              {
+                provider: 'auth0',
+                email: result.user.primaryEmail,
+                linkedAt: new Date().toISOString(),
+              },
+            ],
+            createdAt: new Date().toISOString(),
+          },
+        },
+        200,
+        { 'Set-Cookie': buildSessionCookie(result.sessionToken) }
+      );
+    }
+
+    // Unified Plug-and-Play OAuth 2.0 / OIDC (+ PKCE S256) Authorization URL & Redirect Start
+    // Supports all 13 external providers: google, facebook, x, github, apple, microsoft,
+    // tiktok, amazon, yahoo, linkedin, line, vk, yandex
+    const socialStartMatch = path.match(/^\/api\/auth\/social\/([a-z0-9]+)\/(url|start)$/);
+    if (socialStartMatch && request.method === 'GET') {
+      const provider = socialStartMatch[1];
+      const mode = socialStartMatch[2];
+      if (!isOAuthSocialProvider(provider)) {
+        return json({ ok: false, error: 'UNSUPPORTED_PROVIDER' }, 400);
+      }
+      if (!getProviderCredentials(env, provider).ready) {
+        return json({ ok: false, error: 'PROVIDER_NOT_CONFIGURED' }, 503);
+      }
+
+      const state = randomToken(24);
+      const codeVerifier = randomToken(32);
+      const codeChallenge = await derivePkceChallenge(codeVerifier);
+      const deviceId = randomToken(16);
+      const redirectUri = `${issuer}/api/auth/social/${provider}/callback`;
+
+      const authorizeUrl = buildProviderAuthorizeUrl(provider, env, {
+        state,
+        codeChallenge,
+        redirectUri,
+        deviceId,
+      });
+      if (!authorizeUrl) {
+        return json({ ok: false, error: 'PROVIDER_NOT_CONFIGURED' }, 503);
+      }
+
+      await env.SESSION_KV.put(
+        `social_state:${provider}:${state}`,
+        JSON.stringify({ codeVerifier, redirectUri, deviceId }),
+        { expirationTtl: 600 }
+      );
+
+      if (mode === 'start') {
+        return Response.redirect(authorizeUrl, 302);
+      }
+      return json({ ok: true, url: authorizeUrl });
+    }
+
+    // Unified OAuth 2.0 / OIDC Callback Handler (supports GET and POST for Apple form_post)
+    const socialCallbackMatch = path.match(/^\/api\/auth\/social\/([a-z0-9]+)\/callback\/?$/);
+    if (socialCallbackMatch && (request.method === 'GET' || request.method === 'POST')) {
+      const provider = socialCallbackMatch[1];
+      if (!isOAuthSocialProvider(provider)) {
+        return json({ ok: false, error: 'UNSUPPORTED_PROVIDER' }, 400);
+      }
+
+      let code = '';
+      let state = '';
+      let callbackDeviceId = '';
+      let appleUserJson: string | undefined;
+
+      if (request.method === 'POST') {
+        try {
+          const form = await request.formData();
+          code = String(form.get('code') || '');
+          state = String(form.get('state') || '');
+          callbackDeviceId = String(form.get('device_id') || '');
+          const rawUser = form.get('user');
+          if (typeof rawUser === 'string' && rawUser) {
+            appleUserJson = rawUser;
+          }
+        } catch {
+          return buildOAuthPopupCallbackResponse(issuer, provider, undefined, 'SOCIAL_LOGIN_FAILED');
+        }
+      } else {
+        code = url.searchParams.get('code') || '';
+        state = url.searchParams.get('state') || '';
+        callbackDeviceId = url.searchParams.get('device_id') || '';
+      }
+
+      if (!code || !state || !getProviderCredentials(env, provider).ready) {
+        return buildOAuthPopupCallbackResponse(issuer, provider, undefined, 'SOCIAL_LOGIN_FAILED');
+      }
+
+      const stateKey = `social_state:${provider}:${state}`;
+      const rawState = await env.SESSION_KV.get(stateKey);
+      await env.SESSION_KV.delete(stateKey);
+      if (!rawState) {
+        return buildOAuthPopupCallbackResponse(issuer, provider, undefined, 'SOCIAL_LOGIN_FAILED');
+      }
+      const { codeVerifier, redirectUri, deviceId } = JSON.parse(rawState) as {
+        codeVerifier: string;
+        redirectUri: string;
+        deviceId?: string;
+      };
+
+      const exchange = await exchangeProviderCodeForProfile(provider, env, {
+        code,
+        codeVerifier,
+        redirectUri,
+        deviceId: callbackDeviceId || deviceId,
+        appleUserJson,
+      });
+
+      if (!exchange.ok) {
+        return buildOAuthPopupCallbackResponse(issuer, provider, undefined, exchange.error);
+      }
+
+      const result = await upsertSocialUserAndIssueSession(env, ctx, {
+        provider: exchange.profile.provider,
+        providerSub: exchange.profile.providerSub,
+        email: exchange.profile.email,
+        firstName: exchange.profile.firstName,
+        lastName: exchange.profile.lastName,
+        preferredHandle: exchange.profile.preferredHandle,
+      });
+      return buildOAuthPopupCallbackResponse(issuer, provider, result.sessionToken);
+    }
+
+    if (path === '/api/auth/social/auth0/start' && request.method === 'GET') {
+      const legacyIssuer = (env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay').replace(/\/+$/, '');
+      if (!env.AUTH0_CLIENT_ID) {
+        return Response.redirect(legacyIssuer, 302);
+      }
+      const state = randomToken(24);
+      await env.SESSION_KV.put(`auth0_state:${state}`, '1', { expirationTtl: 600 });
+      const authorizeUrl = new URL(`${legacyIssuer}/authorize`);
+      authorizeUrl.searchParams.set('response_type', 'code');
+      authorizeUrl.searchParams.set('client_id', env.AUTH0_CLIENT_ID);
+      authorizeUrl.searchParams.set('redirect_uri', `${issuer}/api/auth/social/auth0/callback`);
+      authorizeUrl.searchParams.set('scope', 'openid profile email');
+      authorizeUrl.searchParams.set('state', state);
+      return Response.redirect(authorizeUrl.toString(), 302);
+    }
+
+    if (path === '/api/auth/social/auth0/callback' && request.method === 'GET') {
+      const legacyIssuer = (env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay').replace(/\/+$/, '');
+      const code = url.searchParams.get('code');
+      const state = url.searchParams.get('state');
+      if (!code || !state || !env.AUTH0_CLIENT_ID || !env.AUTH0_CLIENT_SECRET) {
+        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+      }
+      const validState = await env.SESSION_KV.get(`auth0_state:${state}`);
+      await env.SESSION_KV.delete(`auth0_state:${state}`);
+      if (!validState) {
+        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+      }
+
+      const tokenResp = await fetch(`${legacyIssuer}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          client_id: env.AUTH0_CLIENT_ID,
+          client_secret: env.AUTH0_CLIENT_SECRET,
+          code,
+          redirect_uri: `${issuer}/api/auth/social/auth0/callback`,
+        }),
+      });
+      if (!tokenResp.ok) {
+        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+      }
+      const tokenData = (await tokenResp.json()) as { access_token?: string };
+      if (!tokenData.access_token) {
+        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+      }
+
+      const userInfoResp = await fetch(`${legacyIssuer}/userinfo`, {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      if (!userInfoResp.ok) {
+        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+      }
+      const profile = (await userInfoResp.json()) as {
+        sub?: string;
+        email?: string;
+        email_verified?: boolean;
+        given_name?: string;
+        family_name?: string;
+        name?: string;
+      };
+      if (!profile.sub || !profile.email || profile.email_verified !== true) {
+        return Response.redirect(`${issuer}/?error=legacy_email_unverified`, 302);
+      }
+
+      const result = await upsertSocialUserAndIssueSession(env, ctx, {
+        provider: 'auth0',
+        providerSub: profile.sub,
+        email: profile.email,
+        firstName: profile.given_name || profile.name,
+        lastName: profile.family_name,
+      });
+
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: `${issuer}/`,
+          'Set-Cookie': buildSessionCookie(result.sessionToken),
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+
+    if (path === '/api/auth/username/check' && request.method === 'GET') {
+      const raw = url.searchParams.get('username') ?? '';
+      const check = validateUsername(raw);
+      if (!check.valid) {
+        return json({ available: false, reason: check.reason, vzMail: check.vzMail });
+      }
+      const existing = await env.AUTH_DB.prepare(
+        `SELECT id FROM users WHERE username = ? LIMIT 1`
+      )
+        .bind(check.normalized)
+        .first();
+      return json({
+        available: !existing,
+        reason: existing ? 'TAKEN' : undefined,
+        normalized: check.normalized,
+        vzMail: check.vzMail,
+      });
+    }
+
+    if (path === '/api/auth/register/email-otp/send' && request.method === 'POST') {
+      const body = (await request.json()) as { email?: string; turnstileToken?: string };
+      const check = isValidExternalEmail(body.email);
+      if (!check.valid) {
+        return json({ ok: false, error: check.reason }, 400);
+      }
+      const turnstileOk = await verifyTurnstile(env, body.turnstileToken, clientIp);
+      if (!turnstileOk) {
+        return json({ ok: false, error: 'BOT_CHECK_FAILED' }, 403);
+      }
+      const allowed = await checkRateLimit(env.SESSION_KV, `reg_otp:${clientIp ?? check.normalized}`, 5, 600);
+      if (!allowed) return json({ ok: false, error: 'RATE_LIMITED' }, 429);
+
+      const exists = await env.AUTH_DB.prepare(
+        `SELECT id FROM users WHERE primary_email = ? LIMIT 1`
+      )
+        .bind(check.normalized)
+        .first();
+      if (exists) {
+        return json({ ok: false, error: 'EMAIL_ALREADY_REGISTERED' }, 409);
+      }
+
+      const code = generateNumericOtp(6);
+      const codeHash = await sha256Hex(code);
+      await env.SESSION_KV.put(
+        `reg_otp:${check.normalized}`,
+        JSON.stringify({ codeHash, attempts: 0 }),
+        { expirationTtl: 600 }
+      );
+      const sent = await dispatchVerificationEmail(
+        env,
+        check.normalized,
+        'Kode verifikasi Akun VZ Anda',
+        `Kode verifikasi Anda adalah: ${code}\n\nMasukkan kode ini untuk melanjutkan pembuatan Akun VZ Anda. Kode berlaku selama 10 menit.`,
+        code
+      );
+      if (!sent) {
+        return json({ ok: false, error: 'EMAIL_DELIVERY_FAILED' }, 503);
+      }
+      return json({ ok: true, email: check.normalized });
+    }
+
+    if (path === '/api/auth/register/email-otp/verify' && request.method === 'POST') {
+      const body = (await request.json()) as { email?: string; code?: string };
+      const check = isValidExternalEmail(body.email);
+      if (!check.valid || !body.code) return json({ ok: false, error: 'INVALID_CODE' }, 400);
+
+      const key = `reg_otp:${check.normalized}`;
+      const raw = await env.SESSION_KV.get(key);
+      if (!raw) return json({ ok: false, error: 'CODE_EXPIRED' }, 400);
+
+      const rec = JSON.parse(raw) as { codeHash: string; attempts: number };
+      if (rec.attempts >= 5) {
+        await env.SESSION_KV.delete(key);
+        return json({ ok: false, error: 'TOO_MANY_ATTEMPTS' }, 429);
+      }
+
+      const candidateHash = await sha256Hex(body.code.trim());
+      if (!constantTimeEqualString(candidateHash, rec.codeHash)) {
+        await env.SESSION_KV.put(key, JSON.stringify({ ...rec, attempts: rec.attempts + 1 }), {
+          expirationTtl: 600,
+        });
+        return json({ ok: false, error: 'INVALID_CODE' }, 400);
+      }
+
+      await env.SESSION_KV.delete(key);
+      const verifiedToken = randomToken(24);
+      await env.SESSION_KV.put(
+        `reg_verified:${verifiedToken}`,
+        JSON.stringify({ email: check.normalized }),
+        { expirationTtl: 1800 }
+      );
+      return json({ ok: true, emailVerificationToken: verifiedToken });
+    }
+
+    if (path === '/api/auth/register/complete' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        emailVerificationToken?: string;
+        firstName?: string;
+        middleName?: string;
+        lastName?: string;
+        birthPlace?: string;
+        birthDay?: number;
+        birthMonth?: number;
+        birthYear?: number;
+        gender?: string;
+        customGender?: string;
+        accountType?: string;
+        username?: string;
+        password?: string;
+        saveRecoveryPhrase?: boolean;
+      };
+
+      if (!body.emailVerificationToken) {
+        return json({ ok: false, error: 'EMAIL_NOT_VERIFIED' }, 400);
+      }
+      const verRaw = await env.SESSION_KV.get(`reg_verified:${body.emailVerificationToken}`);
+      if (!verRaw) return json({ ok: false, error: 'EMAIL_VERIFICATION_EXPIRED' }, 400);
+      const { email } = JSON.parse(verRaw) as { email: string };
+
+      const userCheck = validateUsername(body.username);
+      if (!userCheck.valid) return json({ ok: false, error: 'INVALID_USERNAME' }, 400);
+
+      const dob = validateBirthDate(
+        Number(body.birthDay),
+        Number(body.birthMonth),
+        Number(body.birthYear)
+      );
+      if (!dob.valid) return json({ ok: false, error: dob.reason }, 400);
+
+      const pwStrength = evaluatePasswordStrength(body.password ?? '');
+      if (!pwStrength.valid) return json({ ok: false, error: 'WEAK_PASSWORD' }, 400);
+
+      const userId = `vzu_${randomToken(16)}`;
+      const passwordHash = await hashPasswordWorker(body.password!);
+      const gender =
+        body.gender === 'female' || body.gender === 'male' || body.gender === 'custom'
+          ? body.gender
+          : 'prefer_not_to_say';
+      const accountType =
+        body.accountType === 'organization' || body.accountType === 'business'
+          ? body.accountType
+          : 'personal';
+
+      try {
+        await env.AUTH_DB.prepare(
+          `INSERT INTO users (
+            id, username, vz_mail, primary_email, primary_email_verified,
+            first_name, middle_name, last_name, birth_place, birth_date,
+            gender, custom_gender, account_type, password_hash, password_enabled,
+            recovery_email, recovery_email_verified
+          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1)`
+        )
+          .bind(
+            userId,
+            userCheck.normalized,
+            userCheck.vzMail,
+            email,
+            (body.firstName ?? '').trim().slice(0, 64),
+            body.middleName?.trim().slice(0, 64) || null,
+            body.lastName?.trim().slice(0, 64) || null,
+            body.birthPlace?.trim().slice(0, 80) || null,
+            dob.isoDate,
+            gender,
+            gender === 'custom' ? body.customGender?.trim().slice(0, 64) || null : null,
+            accountType,
+            passwordHash,
+            email
+          )
+          .run();
+      } catch {
+        return json({ ok: false, error: 'USERNAME_OR_EMAIL_TAKEN' }, 409);
+      }
+
+      if (body.saveRecoveryPhrase) {
+        const phraseWords = generateRecoveryPhrase();
+        const phraseHash = await sha256Hex(normalizeRecoveryPhrase(phraseWords));
+        await env.AUTH_DB.prepare(
+          `INSERT INTO user_2fa_methods (id, user_id, method_type, label, secret_hash, enabled, verified_at)
+           VALUES (?, ?, 'recovery_phrase', '12 Kata Pemulihan', ?, 1, CURRENT_TIMESTAMP)`
+        )
+          .bind(`m2fa_${randomToken(12)}`, userId, phraseHash)
+          .run();
+      }
+
+      await env.SESSION_KV.delete(`reg_verified:${body.emailVerificationToken}`);
+      ctx.waitUntil(notifyVzMailProvision(env, userCheck.normalized));
+
+      const sessionToken = randomToken(32);
+      const session: SessionPayload = {
+        userId,
+        username: userCheck.normalized,
+        vzMail: userCheck.vzMail,
+        amr: ['pwd', 'email_verified'],
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 1000 * 60 * 60 * 24 * 14,
+      };
+      await env.SESSION_KV.put(`sess:${await sha256Hex(sessionToken)}`, JSON.stringify(session), {
+        expirationTtl: 60 * 60 * 24 * 14,
+      });
+
+      return json(
+        {
+          ok: true,
+          token: sessionToken,
+          user: {
+            id: userId,
+            username: userCheck.normalized,
+            vzMail: userCheck.vzMail,
+            primaryEmail: email,
+          },
+        },
+        201,
+        { 'Set-Cookie': buildSessionCookie(sessionToken) }
+      );
+    }
+
+    // Password + 2FA policy evaluation & login endpoints on Worker
+    if (path === '/api/auth/login/password' && request.method === 'POST') {
+      const body = (await request.json()) as { identifier?: string; password?: string };
+      const idClean = (body.identifier ?? '').trim().replace(/^@+/, '').toLowerCase();
+      if (!idClean || !body.password) return json({ ok: false, error: 'INVALID_CREDENTIALS' }, 400);
+
+      const allowed = await checkRateLimit(env.SESSION_KV, `login_pw:${clientIp ?? idClean}`, 10, 300);
+      if (!allowed) return json({ ok: false, error: 'RATE_LIMITED' }, 429);
+
+      const user = await env.AUTH_DB.prepare(
+        `SELECT * FROM users WHERE username = ? OR vz_mail = ? OR primary_email = ? LIMIT 1`
+      )
+        .bind(idClean, idClean, idClean)
+        .first<Record<string, string | number | null>>();
+
+      if (!user || !user.password_hash || !user.password_enabled) {
+        return json({ ok: false, error: 'INVALID_CREDENTIALS' }, 401);
+      }
+
+      const valid = await verifyPasswordWorker(body.password, String(user.password_hash));
+      if (!valid) return json({ ok: false, error: 'INVALID_CREDENTIALS' }, 401);
+
+      const methodsRes = await env.AUTH_DB.prepare(
+        `SELECT method_type FROM user_2fa_methods WHERE user_id = ? AND enabled = 1`
+      )
+        .bind(user.id)
+        .all<{ method_type: TwoFactorMethodType }>();
+
+      const enabledMethods = (methodsRes.results ?? []).map((r) => r.method_type);
+      const policy = evaluateLogin2faPolicy({
+        authMethod: 'password',
+        enabled2faMethods: enabledMethods,
+      });
+
+      if (policy.requires2fa) {
+        const challengeToken = randomToken(24);
+        await env.SESSION_KV.put(
+          `mfa:${challengeToken}`,
+          JSON.stringify({ userId: user.id, methods: policy.availableMethods }),
+          { expirationTtl: 600 }
+        );
+        return json({
+          ok: true,
+          requires2fa: true,
+          challengeToken,
+          availableMethods: policy.availableMethods,
+        });
+      }
+
+      const sessionToken = randomToken(32);
+      await env.SESSION_KV.put(
+        `sess:${await sha256Hex(sessionToken)}`,
+        JSON.stringify({
+          userId: user.id,
+          username: user.username,
+          vzMail: user.vz_mail,
+          amr: ['pwd'],
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 1000 * 60 * 60 * 24 * 14,
+        }),
+        { expirationTtl: 60 * 60 * 24 * 14 }
+      );
+      return json({ ok: true, requires2fa: false, token: sessionToken }, 200, {
+        'Set-Cookie': buildSessionCookie(sessionToken),
+      });
+    }
+
+    if (path === '/api/auth/2fa/verify-totp' && request.method === 'POST') {
+      const body = (await request.json()) as { challengeToken?: string; code?: string };
+      if (!body.challengeToken || !body.code) return json({ ok: false, error: 'INVALID_CODE' }, 400);
+      const mfaRaw = await env.SESSION_KV.get(`mfa:${body.challengeToken}`);
+      if (!mfaRaw) return json({ ok: false, error: 'CHALLENGE_EXPIRED' }, 400);
+      const { userId } = JSON.parse(mfaRaw) as { userId: string };
+
+      const totpRow = await env.AUTH_DB.prepare(
+        `SELECT secret_encrypted FROM user_2fa_methods
+         WHERE user_id = ? AND method_type = 'totp' AND enabled = 1 LIMIT 1`
+      )
+        .bind(userId)
+        .first<{ secret_encrypted: string }>();
+      if (!totpRow?.secret_encrypted) return json({ ok: false, error: 'METHOD_NOT_AVAILABLE' }, 400);
+
+      const ok = await verifyTotpCode(totpRow.secret_encrypted, body.code);
+      if (!ok) return json({ ok: false, error: 'INVALID_CODE' }, 401);
+
+      await env.SESSION_KV.delete(`mfa:${body.challengeToken}`);
+      const sessionToken = randomToken(32);
+      await env.SESSION_KV.put(
+        `sess:${await sha256Hex(sessionToken)}`,
+        JSON.stringify({ userId, amr: ['pwd', 'totp'], createdAt: Date.now() }),
+        { expirationTtl: 60 * 60 * 24 * 14 }
+      );
+      return json({ ok: true, token: sessionToken }, 200, {
+        'Set-Cookie': buildSessionCookie(sessionToken),
+      });
+    }
+
+    if (path === '/api/auth/phone-otp/send' && request.method === 'POST') {
+      const body = (await request.json()) as { phone?: string; channel?: PhoneChannel };
+      const phoneCheck = validatePhoneNumber(body.phone ?? '');
+      if (!phoneCheck.valid) return json({ ok: false, error: 'INVALID_PHONE' }, 400);
+      const channel: PhoneChannel =
+        body.channel === 'whatsapp' || body.channel === 'sms' ? body.channel : 'telegram';
+      const code = generateNumericOtp(6);
+      await env.SESSION_KV.put(`phone_otp:${phoneCheck.normalized}`, await sha256Hex(code), {
+        expirationTtl: 600,
+      });
+      await dispatchPhoneOtp(env, channel, phoneCheck.normalized, code);
+      return json({ ok: true, channel });
+    }
+
+    // OAuth Authorize redirect helper (validates client before serving SPA consent view)
+    if (path === '/oauth/authorize' && request.method === 'GET') {
+      const clientId = url.searchParams.get('client_id') ?? '';
+      const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+      const check = validateOAuthRedirect(clientId, redirectUri, VZ_ECOSYSTEM_OAUTH_CLIENTS);
+      if (!check.valid) {
+        return json({ error: 'invalid_request', error_description: check.reason }, 400);
+      }
+      // Serve SPA UI which renders the login/consent experience seamlessly
+      return env.ASSETS.fetch(new Request(new URL('/', url.origin), request));
+    }
+
+    // Fallback: serve React SPA static assets with noindex & security headers
+    const assetResponse = await env.ASSETS.fetch(request);
+    const headers = new Headers(assetResponse.headers);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+      headers.set(k, v);
+    }
+    return new Response(assetResponse.body, {
+      status: assetResponse.status,
+      statusText: assetResponse.statusText,
+      headers,
+    });
+  },
+
+  async scheduled(_controller: CfScheduledController, env: Env): Promise<void> {
+    // Prune audit events older than 90 days to preserve D1 10 GB budget
+    await env.AUTH_DB.prepare(
+      `DELETE FROM audit_events WHERE created_at < datetime('now', '-90 days')`
+    ).run();
+  },
+};
+
+export { buildTotpOtpauthUri, generateBase32Secret };

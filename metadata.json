@@ -1,0 +1,6 @@
+{
+  "name": "Akun VZ — accounts.vz.gay",
+  "description": "Layanan autentikasi, pembuatan akun, dan verifikasi terpadu untuk ekosistem VZ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

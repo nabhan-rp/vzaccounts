@@ -1,0 +1,117 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "vzaccounts"
+main = "cloudflare/worker-accounts.ts"
+compatibility_date = "2026-11-19"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+
+# Dedicated Cloudflare Worker Custom Route for accounts.vz.gay
+routes = [
+  { pattern = "accounts.vz.gay/*", zone_name = "vz.gay" }
+]
+
+# Static React SPA built by `npm run build` (`vite build` -> `./dist`)
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = [
+  "/api/*",
+  "/oauth/*",
+  "/.well-known/*",
+  "/internal/*"
+]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+# Daily Cron Trigger (03:00 UTC): purges expired audit logs and revoked token tombstones
+[triggers]
+crons = ["0 3 * * *"]
+
+[vars]
+APP_URL = "https://accounts.vz.gay"
+PRIMARY_MAIL_DOMAIN = "imy.li"
+VZ_PORTAL_URL = "https://www.vz.gay"
+VZ_MAIL_URL = "https://mail.vz.gay"
+VZ_DASHBOARD_URL = "https://myaccount.vz.gay"
+VZ_PROFILE_URL = "https://profile.vz.gay"
+AUTH0_ISSUER_URL = "https://legacy.accounts.vz.gay"
+AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
+VITE_AUTH0_DOMAIN = "legacy.accounts.vz.gay"
+VITE_AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
+VITE_TURNSTILE_SITE_KEY = "0x4AAAAAAGWaOorjmzmCqhEP"
+MAIL_FROM = "security@noreply.vz.gay"
+
+# 1. Cloudflare Email Sending (Workers Paid) — Transactional verification & security emails
+#    Sends exclusively from `security@noreply.vz.gay` (keeps apex `vz.gay` on Spaceship mailbox
+#    and keeps `@imy.li` exclusively for VZ Mail end-user addresses).
+[[send_email]]
+name = "SEND_EMAIL"
+
+# 2. Dedicated Auth Cloudflare D1 Database (10 GB isolated exclusively for identity records)
+#    Create: npx wrangler d1 create vzaccounts-db
+#    Apply:  npx wrangler d1 execute vzaccounts-db --remote --file=cloudflare/schema.sql
+[[d1_databases]]
+binding = "AUTH_DB"
+database_name = "vzaccounts-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# 3. Cloudflare KV Namespace for high-throughput ephemeral state
+#    Stores active sessions, email/phone OTPs, PKCE authorization codes, and rate limits
+#    (keeps D1 lean for 6M+ user accounts).
+#    Create: npx wrangler kv namespace create SESSION_KV
+[[kv_namespaces]]
+binding = "SESSION_KV"
+id = "REPLACE_WITH_SESSION_KV_ID"
+
+# 4. Optional Cloudflare R2 Bucket for shared ecosystem user avatars (used by myaccount & profile)
+# [[r2_buckets]]
+# binding = "AVATARS_R2"
+# bucket_name = "vzaccounts-avatars"
+
+# 5. Cloudflare Workers Service Bindings (zero-latency internal RPC between VZ Workers)
+#    Active binding to existing VZ Mail Worker (`vzmail`) strictly for `@imy.li` user mailbox onboarding:
+[[services]]
+binding = "VZMAIL"
+service = "vzmail"
+
+#    Prepared bindings for upcoming dedicated Workers (uncomment once deployed):
+# [[services]]
+# binding = "VZDASHBOARD"
+# service = "vzdashboard"
+#
+# [[services]]
+# binding = "VZPROFILE"
+# service = "vzprofile"
+
+# 6. Production Secrets (configure via `npx wrangler secret put <KEY>`):
+#    See `/docs/oauth-setup.md` for full provider setup guides.
+#    - SESSION_SECRET
+#    - OIDC_PRIVATE_JWK
+#    - INTERNAL_RPC_SECRET
+#    - TURNSTILE_SECRET_KEY
+#    - GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
+#    - FACEBOOK_CLIENT_ID / FACEBOOK_CLIENT_SECRET
+#    - X_CLIENT_ID / X_CLIENT_SECRET
+#    - GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET
+#    - APPLE_CLIENT_ID / APPLE_TEAM_ID / APPLE_KEY_ID / APPLE_PRIVATE_KEY (or APPLE_CLIENT_SECRET)
+#    - MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET
+#    - TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET
+#    - AMAZON_CLIENT_ID / AMAZON_CLIENT_SECRET
+#    - YAHOO_CLIENT_ID / YAHOO_CLIENT_SECRET
+#    - LINKEDIN_CLIENT_ID / LINKEDIN_CLIENT_SECRET
+#    - LINE_CLIENT_ID / LINE_CLIENT_SECRET
+#    - VK_CLIENT_ID / VK_CLIENT_SECRET
+#    - YANDEX_CLIENT_ID / YANDEX_CLIENT_SECRET
+#    - TELEGRAM_BOT_TOKEN
+#    - WHATSAPP_CLOUD_TOKEN / WHATSAPP_PHONE_NUMBER_ID
+#    - SMS_GATEWAY_URL / SMS_GATEWAY_API_KEY

@@ -5,6 +5,7 @@ import {
   buildTotpOtpauthUri,
   derivePkceChallengeS256,
   evaluateLogin2faPolicy,
+  evaluateOneTimeUsernameClaim,
   evaluatePasswordStrength,
   generateBase32Secret,
   generateRecoveryPhrase,
@@ -156,6 +157,31 @@ test('PKCE S256 derivation & OAuth redirect URI exact matching', async () => {
   );
   assert.equal(openRedirect.valid, false);
   assert.equal(openRedirect.reason, 'REDIRECT_URI_MISMATCH');
+
+  const nurdbOk = validateOAuthRedirect(
+    'vznurdb',
+    'https://nurdb.vz.gay/api/auth/callback',
+    VZ_ECOSYSTEM_OAUTH_CLIENTS
+  );
+  assert.equal(nurdbOk.valid, true);
+  assert.equal(nurdbOk.client?.name, 'VZ NurDB');
+  assert.deepEqual(nurdbOk.client?.allowedScopes, ['openid', 'profile', 'email']);
+
+  const nurdbBad = validateOAuthRedirect(
+    'vznurdb',
+    'https://nurdb.vz.gay/auth/callback',
+    VZ_ECOSYSTEM_OAUTH_CLIENTS
+  );
+  assert.equal(nurdbBad.valid, false);
+  assert.equal(nurdbBad.reason, 'REDIRECT_URI_MISMATCH');
+
+  const myAccountOk = validateOAuthRedirect(
+    'vzmyaccount',
+    'https://myaccount.vz.gay/auth/callback',
+    VZ_ECOSYSTEM_OAUTH_CLIENTS
+  );
+  assert.equal(myAccountOk.valid, true);
+  assert.ok(myAccountOk.client?.allowedScopes.includes('vz.security'));
 });
 
 test('phone number normalization converts Indonesian 08xx to +628xx', () => {
@@ -163,6 +189,50 @@ test('phone number normalization converts Indonesian 08xx to +628xx', () => {
   assert.equal(idPhone.valid, true);
   assert.equal(idPhone.normalized, '+6281234567890');
   assert.equal(validatePhoneNumber('123').valid, false);
+});
+
+test('one-time username claim enforces eligibility and retired tombstone anti-reuse', () => {
+  const deniedIneligible = evaluateOneTimeUsernameClaim({
+    currentUsername: 'nabhan4821',
+    candidateUsername: 'nabhan.rp',
+    oneTimeEligible: false,
+    takenByAnotherUser: false,
+    isRetiredTombstone: false,
+  });
+  assert.equal(deniedIneligible.allowed, false);
+  assert.equal(deniedIneligible.reason, 'USERNAME_CLAIM_NOT_ELIGIBLE');
+
+  const deniedRetired = evaluateOneTimeUsernameClaim({
+    currentUsername: 'nabhan4821',
+    candidateUsername: 'old.handle',
+    oneTimeEligible: true,
+    takenByAnotherUser: false,
+    isRetiredTombstone: true,
+  });
+  assert.equal(deniedRetired.allowed, false);
+  assert.equal(deniedRetired.reason, 'USERNAME_RETIRED');
+
+  const deniedTaken = evaluateOneTimeUsernameClaim({
+    currentUsername: 'nabhan4821',
+    candidateUsername: 'nadia.putri',
+    oneTimeEligible: true,
+    takenByAnotherUser: true,
+    isRetiredTombstone: false,
+  });
+  assert.equal(deniedTaken.allowed, false);
+  assert.equal(deniedTaken.reason, 'TAKEN');
+
+  const okClaim = evaluateOneTimeUsernameClaim({
+    currentUsername: 'nabhan4821',
+    candidateUsername: 'nabhan.rp',
+    oneTimeEligible: true,
+    takenByAnotherUser: false,
+    isRetiredTombstone: false,
+  });
+  assert.equal(okClaim.allowed, true);
+  assert.equal(okClaim.normalized, 'nabhan.rp');
+  assert.equal(okClaim.vzMail, 'nabhan.rp@imy.li');
+  assert.equal(okClaim.retireOldUsername, 'nabhan4821');
 });
 
 test('plug-and-play social OAuth engine detects config and builds authorize URLs for all 13 providers', () => {

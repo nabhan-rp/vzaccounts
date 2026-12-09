@@ -28,6 +28,7 @@ import {
   buildTotpOtpauthUri,
   constantTimeEqualString,
   evaluateLogin2faPolicy,
+  evaluateOneTimeUsernameClaim,
   evaluatePasswordStrength,
   generateBase32Secret,
   generateRecoveryPhrase,
@@ -42,6 +43,7 @@ import {
   verifyTotpCode,
   type PhoneChannel,
   type TwoFactorMethodType,
+  type VzOAuthClient,
 } from '../src/lib/authCore';
 import {
   buildProviderAuthorizeUrl,
@@ -208,7 +210,12 @@ async function upsertSocialUserAndIssueSession(
     )
       .bind(candidate)
       .first();
-    if (existingHandle) {
+    const retiredHandle = await env.AUTH_DB.prepare(
+      `SELECT username FROM retired_usernames WHERE username = ? LIMIT 1`
+    )
+      .bind(candidate)
+      .first();
+    if (existingHandle || retiredHandle) {
       candidate = `${candidate.slice(0, 24)}${generateNumericOtp(4)}`;
     }
     const userId = `vzu_${randomToken(16)}`;
@@ -220,8 +227,9 @@ async function upsertSocialUserAndIssueSession(
       `INSERT INTO users (
         id, username, vz_mail, primary_email, primary_email_verified,
         first_name, last_name, birth_date, gender, account_type,
-        password_enabled, recovery_email, recovery_email_verified
-      ) VALUES (?, ?, ?, ?, 1, ?, ?, '2000-01-01', 'prefer_not_to_say', 'personal', 0, ?, 1)`
+        password_enabled, recovery_email, recovery_email_verified,
+        vz_mail_activated, one_time_username_eligible
+      ) VALUES (?, ?, ?, ?, 1, ?, ?, '2000-01-01', 'prefer_not_to_say', 'personal', 0, ?, 1, 0, 1)`
     )
       .bind(userId, candidate, vzMail, normalizedEmail, firstName, lastName, normalizedEmail)
       .run();
@@ -234,7 +242,7 @@ async function upsertSocialUserAndIssueSession(
       first_name: firstName,
       last_name: lastName,
     };
-    ctx.waitUntil(notifyVzMailProvision(env, candidate));
+    // Do NOT auto-provision VZ Mail for social signups: handle is reserved only until user opts in.
   }
 
   await env.AUTH_DB.prepare(
@@ -559,8 +567,243 @@ function buildSessionCookie(token: string, maxAgeSeconds = 60 * 60 * 24 * 14): s
 
 function verifyInternalBindingAuth(request: Request, env: Env): boolean {
   if (!env.INTERNAL_RPC_SECRET) return false;
-  const header = request.headers.get('X-VZ-Service-Secret') ?? '';
+  const header =
+    request.headers.get('X-VZ-Internal-Secret') ??
+    request.headers.get('X-VZ-Service-Secret') ??
+    '';
   return constantTimeEqualString(header, env.INTERNAL_RPC_SECRET);
+}
+
+function verifySameOriginMutation(request: Request, issuer: string): boolean {
+  const authHeader = request.headers.get('Authorization') ?? '';
+  if (authHeader.startsWith('Bearer ')) return true;
+  const origin = request.headers.get('Origin');
+  if (origin) {
+    return origin === issuer;
+  }
+  const secFetchSite = request.headers.get('Sec-Fetch-Site');
+  if (secFetchSite === 'same-origin') return true;
+  return request.headers.get('X-Requested-With') === 'XMLHttpRequest';
+}
+
+interface ResolvedOAuthClient extends VzOAuthClient {
+  clientSecretHash: string | null;
+}
+
+async function loadOAuthClientById(
+  env: Env,
+  clientId: string
+): Promise<ResolvedOAuthClient | null> {
+  if (!clientId) return null;
+  try {
+    const row = await env.AUTH_DB.prepare(
+      `SELECT client_id, client_name, service_domain, description_id, description_en,
+              client_type, client_secret_hash, redirect_uris_json, allowed_scopes_json, first_party
+       FROM oauth_clients WHERE client_id = ? LIMIT 1`
+    )
+      .bind(clientId)
+      .first<{
+        client_id: string;
+        client_name: string;
+        service_domain: string;
+        description_id: string;
+        description_en: string;
+        client_type: 'public' | 'confidential';
+        client_secret_hash: string | null;
+        redirect_uris_json: string;
+        allowed_scopes_json: string;
+        first_party: number;
+      }>();
+
+    if (row) {
+      let redirectUris: string[] = [];
+      let allowedScopes: string[] = ['openid', 'profile', 'email'];
+      try {
+        const parsedUris = JSON.parse(row.redirect_uris_json);
+        if (Array.isArray(parsedUris)) {
+          redirectUris = parsedUris.filter((u): u is string => typeof u === 'string');
+        }
+      } catch {
+        redirectUris = [];
+      }
+      try {
+        const parsedScopes = JSON.parse(row.allowed_scopes_json);
+        if (Array.isArray(parsedScopes)) {
+          allowedScopes = parsedScopes.filter((s): s is string => typeof s === 'string');
+        }
+      } catch {
+        allowedScopes = ['openid', 'profile', 'email'];
+      }
+      return {
+        clientId: row.client_id,
+        name: row.client_name,
+        domain: row.service_domain,
+        description: {
+          id: row.description_id,
+          en: row.description_en,
+        },
+        clientType: row.client_type === 'confidential' ? 'confidential' : 'public',
+        clientSecretHash: row.client_secret_hash ? row.client_secret_hash.trim() : null,
+        redirectUris,
+        allowedScopes,
+        firstParty: Boolean(row.first_party),
+      };
+    }
+  } catch {
+    // Fallback to static first-party registry if D1 table is not yet seeded
+  }
+
+  const fallback = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === clientId);
+  return fallback ? { ...fallback, clientSecretHash: null } : null;
+}
+
+async function resolveOAuthClientRedirect(
+  env: Env,
+  clientId: string,
+  redirectUri: string
+): Promise<{ valid: boolean; client?: ResolvedOAuthClient; reason?: string }> {
+  const client = await loadOAuthClientById(env, clientId);
+  if (!client) {
+    return { valid: false, reason: 'CLIENT_NOT_FOUND' };
+  }
+  const check = validateOAuthRedirect(clientId, redirectUri, [client]);
+  if (!check.valid) {
+    return { valid: false, reason: check.reason };
+  }
+  return { valid: true, client };
+}
+
+function extractTokenClientCredentials(
+  request: Request,
+  params: Record<string, string>
+): { clientId: string; clientSecret: string } {
+  let clientId = params.client_id ?? '';
+  let clientSecret = params.client_secret ?? '';
+  const authHeader = request.headers.get('Authorization') ?? '';
+  if (authHeader.startsWith('Basic ')) {
+    try {
+      const decoded = atob(authHeader.slice(6).trim());
+      const sep = decoded.indexOf(':');
+      if (sep !== -1) {
+        const basicId = decodeURIComponent(decoded.slice(0, sep));
+        const basicSecret = decodeURIComponent(decoded.slice(sep + 1));
+        if (!clientId) clientId = basicId;
+        if (!clientSecret) clientSecret = basicSecret;
+      }
+    } catch {
+      // Ignore malformed Basic Authorization header
+    }
+  }
+  return { clientId, clientSecret };
+}
+
+async function loadAuthenticatedSessionUser(
+  request: Request,
+  env: Env
+): Promise<{
+  session: SessionPayload;
+  user: Record<string, unknown>;
+} | null> {
+  const token = readSessionToken(request);
+  if (!token) return null;
+  const raw = await env.SESSION_KV.get(`sess:${await sha256Hex(token)}`);
+  if (!raw) return null;
+
+  let session: SessionPayload;
+  try {
+    session = JSON.parse(raw) as SessionPayload;
+  } catch {
+    return null;
+  }
+  if (!session.userId || (session.expiresAt && session.expiresAt < Date.now())) {
+    return null;
+  }
+
+  const row = await env.AUTH_DB.prepare(
+    `SELECT id, username, vz_mail, vz_mail_activated, vz_mail_activated_at,
+            one_time_username_eligible, one_time_username_claimed_at,
+            primary_email, primary_email_verified,
+            first_name, middle_name, last_name, birth_place, birth_date,
+            gender, custom_gender, account_type, password_enabled,
+            recovery_email, recovery_email_verified,
+            phone_number, phone_channel, phone_verified, created_at
+     FROM users WHERE id = ? AND status = 'active' LIMIT 1`
+  )
+    .bind(session.userId)
+    .first<Record<string, string | number | null>>();
+  if (!row) return null;
+
+  const methodsRes = await env.AUTH_DB.prepare(
+    `SELECT id, method_type, label, enabled, created_at
+     FROM user_2fa_methods WHERE user_id = ? AND enabled = 1`
+  )
+    .bind(session.userId)
+    .all<{
+      id: string;
+      method_type: TwoFactorMethodType;
+      label: string;
+      enabled: number;
+      created_at: string;
+    }>();
+
+  const socialRes = await env.AUTH_DB.prepare(
+    `SELECT provider, provider_email, linked_at
+     FROM social_identities WHERE user_id = ?`
+  )
+    .bind(session.userId)
+    .all<{ provider: string; provider_email: string | null; linked_at: string }>();
+
+  const methods = methodsRes.results ?? [];
+  const enabled2faMethods = Array.from(new Set(methods.map((m) => m.method_type)));
+  const passkeys = methods
+    .filter((m) => m.method_type === 'passkey')
+    .map((m) => ({ id: m.id, label: m.label, createdAt: m.created_at }));
+
+  const firstName = String(row.first_name ?? '');
+  const middleName = String(row.middle_name ?? '');
+  const lastName = String(row.last_name ?? '');
+
+  return {
+    session,
+    user: {
+      id: String(row.id),
+      username: String(row.username),
+      vzMail: String(row.vz_mail),
+      vzMailActivated: Boolean(row.vz_mail_activated),
+      vzMailActivatedAt: row.vz_mail_activated_at ? String(row.vz_mail_activated_at) : null,
+      oneTimeUsernameEligible: Boolean(row.one_time_username_eligible),
+      oneTimeUsernameClaimedAt: row.one_time_username_claimed_at
+        ? String(row.one_time_username_claimed_at)
+        : null,
+      primaryEmail: String(row.primary_email),
+      primaryEmailVerified: Boolean(row.primary_email_verified),
+      firstName,
+      middleName,
+      lastName,
+      fullName: [firstName, middleName, lastName].filter(Boolean).join(' '),
+      birthPlace: String(row.birth_place ?? ''),
+      birthDate: String(row.birth_date ?? '2000-01-01'),
+      gender: String(row.gender ?? 'prefer_not_to_say'),
+      customGender: String(row.custom_gender ?? ''),
+      accountType: String(row.account_type ?? 'personal'),
+      passwordEnabled: Boolean(row.password_enabled),
+      recoveryEmail: row.recovery_email ? String(row.recovery_email) : null,
+      recoveryEmailVerified: Boolean(row.recovery_email_verified),
+      phoneNumber: row.phone_number ? String(row.phone_number) : null,
+      phoneChannel: String(row.phone_channel ?? 'telegram'),
+      phoneVerified: Boolean(row.phone_verified),
+      totpEnabled: enabled2faMethods.includes('totp'),
+      recoveryPhraseEnabled: enabled2faMethods.includes('recovery_phrase'),
+      passkeys,
+      enabled2faMethods,
+      socialProviders: (socialRes.results ?? []).map((s) => ({
+        provider: s.provider,
+        email: s.provider_email ?? String(row.primary_email),
+        linkedAt: s.linked_at,
+      })),
+      createdAt: String(row.created_at ?? new Date().toISOString()),
+    },
+  };
 }
 
 export default {
@@ -587,7 +830,7 @@ export default {
         subject_types_supported: ['public'],
         id_token_signing_alg_values_supported: ['ES256'],
         scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
-        token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+        token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
         code_challenge_methods_supported: ['S256'],
         claims_supported: [
           'sub',
@@ -599,6 +842,8 @@ export default {
           'email',
           'email_verified',
           'vz_mail',
+          'vz_mail_activated',
+          'one_time_username_eligible',
           'birthdate',
           'gender',
         ],
@@ -611,7 +856,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 2. Internal Service Binding Endpoints for myaccount.vz.gay & profile.vz.gay
+    // 2. Internal Service Binding Endpoints for myaccount.vz.gay, profile.vz.gay & mail.vz.gay
     //    (Mirrors Microsoft My Sign-Ins management over zero-latency CF Service Bindings)
     // ------------------------------------------------------------------------
     if (path.startsWith('/internal/')) {
@@ -623,7 +868,9 @@ export default {
         const body = (await request.json()) as { userId?: string };
         if (!body.userId) return json({ ok: false, error: 'INVALID_USER' }, 400);
         const user = await env.AUTH_DB.prepare(
-          `SELECT id, username, vz_mail, primary_email, primary_email_verified,
+          `SELECT id, username, vz_mail, vz_mail_activated, vz_mail_activated_at,
+                  one_time_username_eligible, one_time_username_claimed_at,
+                  primary_email, primary_email_verified,
                   password_enabled, recovery_email, recovery_email_verified,
                   phone_number, phone_channel, phone_verified
            FROM users WHERE id = ? LIMIT 1`
@@ -637,7 +884,18 @@ export default {
         )
           .bind(body.userId)
           .all();
-        return json({ ok: true, user, methods: methods.results ?? [] });
+        const retired = await env.AUTH_DB.prepare(
+          `SELECT username, replaced_by_username, reason, retired_at
+           FROM retired_usernames WHERE user_id = ? ORDER BY retired_at DESC LIMIT 20`
+        )
+          .bind(body.userId)
+          .all();
+        return json({
+          ok: true,
+          user,
+          methods: methods.results ?? [],
+          retiredUsernames: retired.results ?? [],
+        });
       }
 
       if (path === '/internal/v1/security/password-toggle' && request.method === 'POST') {
@@ -651,6 +909,126 @@ export default {
           .bind(body.enabled ? 1 : 0, body.userId)
           .run();
         return json({ ok: true, passwordEnabled: body.enabled });
+      }
+
+      if (path === '/internal/v1/username/claim' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; username?: string };
+        if (!body.userId || !body.username) {
+          return json({ ok: false, error: 'INVALID_REQUEST' }, 400);
+        }
+        const currentUser = await env.AUTH_DB.prepare(
+          `SELECT id, username, vz_mail, vz_mail_activated, one_time_username_eligible
+           FROM users WHERE id = ? AND status = 'active' LIMIT 1`
+        )
+          .bind(body.userId)
+          .first<{
+            id: string;
+            username: string;
+            vz_mail: string;
+            vz_mail_activated: number;
+            one_time_username_eligible: number;
+          }>();
+        if (!currentUser) return json({ ok: false, error: 'NOT_FOUND' }, 404);
+
+        const candidateClean = sanitizeUsername(body.username);
+        const existingOther = await env.AUTH_DB.prepare(
+          `SELECT id FROM users WHERE username = ? AND id != ? LIMIT 1`
+        )
+          .bind(candidateClean, currentUser.id)
+          .first();
+        const retiredHit = await env.AUTH_DB.prepare(
+          `SELECT username FROM retired_usernames WHERE username = ? LIMIT 1`
+        )
+          .bind(candidateClean)
+          .first();
+
+        const decision = evaluateOneTimeUsernameClaim({
+          currentUsername: currentUser.username,
+          candidateUsername: body.username,
+          oneTimeEligible: Boolean(currentUser.one_time_username_eligible),
+          takenByAnotherUser: Boolean(existingOther),
+          isRetiredTombstone: Boolean(retiredHit),
+        });
+        if (!decision.allowed) {
+          const status =
+            decision.reason === 'TAKEN' || decision.reason === 'USERNAME_RETIRED' ? 409 : 400;
+          return json({ ok: false, error: decision.reason || 'INVALID_USERNAME' }, status);
+        }
+
+        const newVzMail = `${decision.normalized}@${env.PRIMARY_MAIL_DOMAIN || 'imy.li'}`;
+        if (decision.retireOldUsername) {
+          await env.AUTH_DB.prepare(
+            `INSERT OR IGNORE INTO retired_usernames (username, user_id, replaced_by_username, reason)
+             VALUES (?, ?, ?, 'username_claimed')`
+          )
+            .bind(decision.retireOldUsername, currentUser.id, decision.normalized)
+            .run();
+        }
+
+        try {
+          await env.AUTH_DB.prepare(
+            `UPDATE users
+             SET username = ?, vz_mail = ?,
+                 one_time_username_eligible = 0,
+                 one_time_username_claimed_at = CURRENT_TIMESTAMP,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          )
+            .bind(decision.normalized, newVzMail, currentUser.id)
+            .run();
+        } catch {
+          return json({ ok: false, error: 'TAKEN' }, 409);
+        }
+
+        return json({
+          ok: true,
+          user: {
+            id: currentUser.id,
+            username: decision.normalized,
+            vzMail: newVzMail,
+            vzMailActivated: Boolean(currentUser.vz_mail_activated),
+            oneTimeUsernameEligible: false,
+            oneTimeUsernameClaimedAt: new Date().toISOString(),
+          },
+          retiredUsername: decision.retireOldUsername,
+        });
+      }
+
+      if (path === '/internal/v1/mail/activate' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; acceptTerms?: boolean };
+        if (!body.userId) return json({ ok: false, error: 'INVALID_USER' }, 400);
+        if (body.acceptTerms !== true) {
+          return json({ ok: false, error: 'VZMAIL_CONSENT_REQUIRED' }, 400);
+        }
+        const user = await env.AUTH_DB.prepare(
+          `SELECT id, username, vz_mail, vz_mail_activated
+           FROM users WHERE id = ? AND status = 'active' LIMIT 1`
+        )
+          .bind(body.userId)
+          .first<{ id: string; username: string; vz_mail: string; vz_mail_activated: number }>();
+        if (!user) return json({ ok: false, error: 'NOT_FOUND' }, 404);
+
+        const nowIso = new Date().toISOString();
+        await env.AUTH_DB.prepare(
+          `UPDATE users
+           SET vz_mail_activated = 1,
+               vz_mail_activated_at = COALESCE(vz_mail_activated_at, ?),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+          .bind(nowIso, user.id)
+          .run();
+
+        if (!user.vz_mail_activated && env.VZMAIL) {
+          ctx.waitUntil(notifyVzMailProvision(env, user.username));
+        }
+
+        return json({
+          ok: true,
+          vzMail: user.vz_mail,
+          vzMailActivated: true,
+          vzMailActivatedAt: nowIso,
+        });
       }
 
       if (path === '/internal/v1/profile/public-core' && request.method === 'POST') {
@@ -681,12 +1059,26 @@ export default {
         return json({ error: 'unsupported_grant_type' }, 400);
       }
       const code = params.code;
-      const clientId = params.client_id;
+      const { clientId, clientSecret } = extractTokenClientCredentials(request, params);
       const redirectUri = params.redirect_uri;
       const codeVerifier = params.code_verifier;
 
       if (!code || !clientId || !redirectUri) {
         return json({ error: 'invalid_request' }, 400);
+      }
+
+      const registeredClient = await loadOAuthClientById(env, clientId);
+      if (!registeredClient) {
+        return json({ error: 'invalid_client' }, 401);
+      }
+      if (registeredClient.clientSecretHash) {
+        if (!clientSecret) {
+          return json({ error: 'invalid_client' }, 401);
+        }
+        const providedHash = await sha256Hex(clientSecret);
+        if (!constantTimeEqualString(providedHash, registeredClient.clientSecretHash.toLowerCase())) {
+          return json({ error: 'invalid_client' }, 401);
+        }
       }
 
       const storedRaw = await env.SESSION_KV.get(`oauth_code:${code}`);
@@ -714,10 +1106,13 @@ export default {
         if (!pkceOk) {
           return json({ error: 'invalid_grant', error_description: 'PKCE verification failed' }, 400);
         }
+      } else if (!registeredClient.clientSecretHash) {
+        return json({ error: 'invalid_grant', error_description: 'PKCE or client secret required' }, 400);
       }
 
       const user = await env.AUTH_DB.prepare(
-        `SELECT id, username, vz_mail, primary_email, primary_email_verified,
+        `SELECT id, username, vz_mail, vz_mail_activated, one_time_username_eligible,
+                primary_email, primary_email_verified,
                 first_name, middle_name, last_name, birth_date, gender
          FROM users WHERE id = ? LIMIT 1`
       )
@@ -746,6 +1141,8 @@ export default {
         email: user.primary_email,
         email_verified: Boolean(user.primary_email_verified),
         vz_mail: user.vz_mail,
+        vz_mail_activated: Boolean(user.vz_mail_activated),
+        one_time_username_eligible: Boolean(user.one_time_username_eligible),
       });
 
       const accessToken = await signJwtEs256(env, {
@@ -779,7 +1176,8 @@ export default {
       if (!tokenMetaRaw) return json({ error: 'invalid_token' }, 401);
       const { userId } = JSON.parse(tokenMetaRaw) as { userId: string };
       const user = await env.AUTH_DB.prepare(
-        `SELECT id, username, vz_mail, primary_email, primary_email_verified,
+        `SELECT id, username, vz_mail, vz_mail_activated, one_time_username_eligible,
+                primary_email, primary_email_verified,
                 first_name, middle_name, last_name, birth_date, gender
          FROM users WHERE id = ? LIMIT 1`
       )
@@ -796,6 +1194,8 @@ export default {
         email: user.primary_email,
         email_verified: Boolean(user.primary_email_verified),
         vz_mail: user.vz_mail,
+        vz_mail_activated: Boolean(user.vz_mail_activated),
+        one_time_username_eligible: Boolean(user.one_time_username_eligible),
         birthdate: user.birth_date,
         gender: user.gender,
       });
@@ -850,6 +1250,10 @@ export default {
             id: result.user.id,
             username: result.user.username,
             vzMail: result.user.vzMail,
+            vzMailActivated: false,
+            vzMailActivatedAt: null,
+            oneTimeUsernameEligible: true,
+            oneTimeUsernameClaimedAt: null,
             primaryEmail: result.user.primaryEmail,
             primaryEmailVerified: true,
             firstName: result.user.firstName,
@@ -1094,9 +1498,22 @@ export default {
       )
         .bind(check.normalized)
         .first();
+      if (existing) {
+        return json({
+          available: false,
+          reason: 'TAKEN',
+          normalized: check.normalized,
+          vzMail: check.vzMail,
+        });
+      }
+      const retired = await env.AUTH_DB.prepare(
+        `SELECT username FROM retired_usernames WHERE username = ? LIMIT 1`
+      )
+        .bind(check.normalized)
+        .first();
       return json({
-        available: !existing,
-        reason: existing ? 'TAKEN' : undefined,
+        available: !retired,
+        reason: retired ? 'USERNAME_RETIRED' : undefined,
         normalized: check.normalized,
         vzMail: check.vzMail,
       });
@@ -1193,6 +1610,9 @@ export default {
         username?: string;
         password?: string;
         saveRecoveryPhrase?: boolean;
+        enableRecoveryPhrase?: boolean;
+        activateVzMail?: boolean;
+        vzMailConsentAccepted?: boolean;
       };
 
       if (!body.emailVerificationToken) {
@@ -1204,6 +1624,20 @@ export default {
 
       const userCheck = validateUsername(body.username);
       if (!userCheck.valid) return json({ ok: false, error: 'INVALID_USERNAME' }, 400);
+
+      const retiredHit = await env.AUTH_DB.prepare(
+        `SELECT username FROM retired_usernames WHERE username = ? LIMIT 1`
+      )
+        .bind(userCheck.normalized)
+        .first();
+      if (retiredHit) {
+        return json({ ok: false, error: 'USERNAME_RETIRED' }, 409);
+      }
+
+      const activateVzMail = Boolean(body.activateVzMail);
+      if (activateVzMail && !body.vzMailConsentAccepted) {
+        return json({ ok: false, error: 'VZMAIL_CONSENT_REQUIRED' }, 400);
+      }
 
       const dob = validateBirthDate(
         Number(body.birthDay),
@@ -1225,6 +1659,13 @@ export default {
         body.accountType === 'organization' || body.accountType === 'business'
           ? body.accountType
           : 'personal';
+      const nowIso = new Date().toISOString();
+      const firstName = (body.firstName ?? '').trim().slice(0, 64);
+      const middleName = body.middleName?.trim().slice(0, 64) || '';
+      const lastName = body.lastName?.trim().slice(0, 64) || '';
+      const birthPlace = body.birthPlace?.trim().slice(0, 80) || '';
+      const customGender = gender === 'custom' ? body.customGender?.trim().slice(0, 64) || '' : '';
+      const oneTimeEligible = !activateVzMail;
 
       try {
         await env.AUTH_DB.prepare(
@@ -1232,31 +1673,36 @@ export default {
             id, username, vz_mail, primary_email, primary_email_verified,
             first_name, middle_name, last_name, birth_place, birth_date,
             gender, custom_gender, account_type, password_hash, password_enabled,
-            recovery_email, recovery_email_verified
-          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1)`
+            recovery_email, recovery_email_verified,
+            vz_mail_activated, vz_mail_activated_at, one_time_username_eligible
+          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?)`
         )
           .bind(
             userId,
             userCheck.normalized,
             userCheck.vzMail,
             email,
-            (body.firstName ?? '').trim().slice(0, 64),
-            body.middleName?.trim().slice(0, 64) || null,
-            body.lastName?.trim().slice(0, 64) || null,
-            body.birthPlace?.trim().slice(0, 80) || null,
+            firstName,
+            middleName || null,
+            lastName || null,
+            birthPlace || null,
             dob.isoDate,
             gender,
-            gender === 'custom' ? body.customGender?.trim().slice(0, 64) || null : null,
+            customGender || null,
             accountType,
             passwordHash,
-            email
+            email,
+            activateVzMail ? 1 : 0,
+            activateVzMail ? nowIso : null,
+            oneTimeEligible ? 1 : 0
           )
           .run();
       } catch {
         return json({ ok: false, error: 'USERNAME_OR_EMAIL_TAKEN' }, 409);
       }
 
-      if (body.saveRecoveryPhrase) {
+      const enablePhrase = Boolean(body.saveRecoveryPhrase || body.enableRecoveryPhrase);
+      if (enablePhrase) {
         const phraseWords = generateRecoveryPhrase();
         const phraseHash = await sha256Hex(normalizeRecoveryPhrase(phraseWords));
         await env.AUTH_DB.prepare(
@@ -1268,7 +1714,10 @@ export default {
       }
 
       await env.SESSION_KV.delete(`reg_verified:${body.emailVerificationToken}`);
-      ctx.waitUntil(notifyVzMailProvision(env, userCheck.normalized));
+      // Only trigger VZMAIL mailbox onboarding when user explicitly opted in AND binding is configured
+      if (activateVzMail && env.VZMAIL) {
+        ctx.waitUntil(notifyVzMailProvision(env, userCheck.normalized));
+      }
 
       const sessionToken = randomToken(32);
       const session: SessionPayload = {
@@ -1291,12 +1740,69 @@ export default {
             id: userId,
             username: userCheck.normalized,
             vzMail: userCheck.vzMail,
+            vzMailActivated: activateVzMail,
+            vzMailActivatedAt: activateVzMail ? nowIso : null,
+            oneTimeUsernameEligible: oneTimeEligible,
+            oneTimeUsernameClaimedAt: null,
             primaryEmail: email,
+            primaryEmailVerified: true,
+            firstName,
+            middleName,
+            lastName,
+            fullName: [firstName, middleName, lastName].filter(Boolean).join(' '),
+            birthPlace,
+            birthDate: dob.isoDate,
+            gender,
+            customGender,
+            accountType,
+            passwordEnabled: true,
+            recoveryEmail: email,
+            recoveryEmailVerified: true,
+            phoneNumber: null,
+            phoneChannel: 'telegram',
+            phoneVerified: false,
+            totpEnabled: false,
+            recoveryPhraseEnabled: enablePhrase,
+            passkeys: [],
+            enabled2faMethods: enablePhrase ? ['recovery_phrase'] : [],
+            socialProviders: [],
+            createdAt: nowIso,
           },
         },
         201,
         { 'Set-Cookie': buildSessionCookie(sessionToken) }
       );
+    }
+
+    if (path === '/api/account/vzmail/activate' && request.method === 'POST') {
+      if (!verifySameOriginMutation(request, issuer)) {
+        return json({ ok: false, error: 'FORBIDDEN' }, 403);
+      }
+      const auth = await loadAuthenticatedSessionUser(request, env);
+      if (!auth) {
+        return json({ ok: false, error: 'UNAUTHORIZED' }, 401);
+      }
+      const body = (await request.json()) as { acceptTerms?: boolean };
+      if (body.acceptTerms !== true) {
+        return json({ ok: false, error: 'VZMAIL_CONSENT_REQUIRED' }, 400);
+      }
+      const nowIso = new Date().toISOString();
+      await env.AUTH_DB.prepare(
+        `UPDATE users
+         SET vz_mail_activated = 1,
+             vz_mail_activated_at = COALESCE(vz_mail_activated_at, ?),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      )
+        .bind(nowIso, auth.session.userId)
+        .run();
+
+      if (!auth.user.vzMailActivated && env.VZMAIL) {
+        ctx.waitUntil(notifyVzMailProvision(env, String(auth.user.username)));
+      }
+
+      const refreshed = await loadAuthenticatedSessionUser(request, env);
+      return json({ ok: true, user: refreshed?.user ?? auth.user });
     }
 
     // Password + 2FA policy evaluation & login endpoints on Worker
@@ -1410,11 +1916,131 @@ export default {
       return json({ ok: true, channel });
     }
 
-    // OAuth Authorize redirect helper (validates client before serving SPA consent view)
+    if (path === '/api/auth/session' && request.method === 'GET') {
+      const auth = await loadAuthenticatedSessionUser(request, env);
+      if (!auth) {
+        return json({ authenticated: false, user: null }, 200, { 'Cache-Control': 'no-store' });
+      }
+      return json(
+        {
+          authenticated: true,
+          user: auth.user,
+          amr: auth.session.amr ?? [],
+        },
+        200,
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
+    if (path === '/api/auth/logout' && request.method === 'POST') {
+      if (!verifySameOriginMutation(request, issuer)) {
+        return json({ ok: false, error: 'FORBIDDEN' }, 403);
+      }
+      const token = readSessionToken(request);
+      if (token) {
+        await env.SESSION_KV.delete(`sess:${await sha256Hex(token)}`);
+      }
+      return json({ ok: true }, 200, {
+        'Set-Cookie': 'vz_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0',
+      });
+    }
+
+    if (path === '/api/oauth/client' && request.method === 'GET') {
+      const clientId = url.searchParams.get('client_id') ?? '';
+      const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+      const check = await resolveOAuthClientRedirect(env, clientId, redirectUri);
+      if (!check.valid || !check.client) {
+        return json({ ok: false, error: check.reason }, 400);
+      }
+      return json({
+        ok: true,
+        client: {
+          clientId: check.client.clientId,
+          name: check.client.name,
+          domain: check.client.domain,
+          description: check.client.description,
+          firstParty: check.client.firstParty,
+        },
+      });
+    }
+
+    if (path === '/api/oauth/consent' && request.method === 'POST') {
+      if (!verifySameOriginMutation(request, issuer)) {
+        return json({ ok: false, error: 'FORBIDDEN' }, 403);
+      }
+      const auth = await loadAuthenticatedSessionUser(request, env);
+      if (!auth) {
+        return json({ ok: false, error: 'UNAUTHORIZED' }, 401);
+      }
+
+      const body = (await request.json()) as {
+        clientId?: string;
+        redirectUri?: string;
+        scope?: string;
+        state?: string;
+        codeChallenge?: string;
+        nonce?: string;
+        approve?: boolean;
+      };
+
+      const check = await resolveOAuthClientRedirect(env, body.clientId ?? '', body.redirectUri ?? '');
+      if (!check.valid || !check.client) {
+        return json({ ok: false, error: check.reason }, 400);
+      }
+
+      const targetUrl = new URL(body.redirectUri!);
+      if (!body.approve) {
+        targetUrl.searchParams.set('error', 'access_denied');
+        if (body.state) targetUrl.searchParams.set('state', body.state);
+        return json({ ok: true, redirectUrl: targetUrl.toString() });
+      }
+
+      const requestedScopes = (body.scope || 'openid profile email')
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allowedSet = new Set(check.client.allowedScopes);
+      const grantedScopes = requestedScopes.filter((s) => allowedSet.has(s));
+      const finalScopes = grantedScopes.length > 0 ? grantedScopes : ['openid'];
+
+      try {
+        await env.AUTH_DB.prepare(
+          `INSERT INTO oauth_consents (user_id, client_id, scopes_json, granted_at)
+           VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(user_id, client_id) DO UPDATE SET
+             scopes_json = excluded.scopes_json,
+             granted_at = CURRENT_TIMESTAMP`
+        )
+          .bind(auth.session.userId, check.client.clientId, JSON.stringify(finalScopes))
+          .run();
+      } catch {
+        // Do not block authorization if client exists only in static fallback before D1 seed
+      }
+
+      const code = randomToken(24);
+      await env.SESSION_KV.put(
+        `oauth_code:${code}`,
+        JSON.stringify({
+          userId: auth.session.userId,
+          clientId: check.client.clientId,
+          redirectUri: body.redirectUri!,
+          scope: finalScopes.join(' '),
+          codeChallenge: body.codeChallenge || undefined,
+          nonce: body.nonce || undefined,
+        }),
+        { expirationTtl: 120 }
+      );
+
+      targetUrl.searchParams.set('code', code);
+      if (body.state) targetUrl.searchParams.set('state', body.state);
+      return json({ ok: true, code, redirectUrl: targetUrl.toString() });
+    }
+
+    // OAuth Authorize redirect helper (validates client against D1 oauth_clients before serving SPA)
     if (path === '/oauth/authorize' && request.method === 'GET') {
       const clientId = url.searchParams.get('client_id') ?? '';
       const redirectUri = url.searchParams.get('redirect_uri') ?? '';
-      const check = validateOAuthRedirect(clientId, redirectUri, VZ_ECOSYSTEM_OAUTH_CLIENTS);
+      const check = await resolveOAuthClientRedirect(env, clientId, redirectUri);
       if (!check.valid) {
         return json({ error: 'invalid_request', error_description: check.reason }, 400);
       }

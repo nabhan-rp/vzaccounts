@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS users (
     CHECK (phone_channel IN ('telegram', 'whatsapp', 'sms')),
   phone_verified INTEGER NOT NULL DEFAULT 0,
   telegram_chat_id TEXT DEFAULT NULL,
+  vz_mail_activated INTEGER NOT NULL DEFAULT 0,
+  vz_mail_activated_at TEXT DEFAULT NULL,
+  one_time_username_eligible INTEGER NOT NULL DEFAULT 0,
+  one_time_username_claimed_at TEXT DEFAULT NULL,
   status TEXT NOT NULL DEFAULT 'active'
     CHECK (status IN ('active', 'suspended', 'deleted')),
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -38,6 +42,19 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE INDEX IF NOT EXISTS idx_users_username ON users (username);
 CREATE INDEX IF NOT EXISTS idx_users_vz_mail ON users (vz_mail);
 CREATE INDEX IF NOT EXISTS idx_users_primary_email ON users (primary_email);
+
+-- Permanently Retired Usernames (Anti-Reuse Tombstone)
+-- Blocks re-registration of previous handles after a 1x username claim or account deletion
+CREATE TABLE IF NOT EXISTS retired_usernames (
+  username TEXT PRIMARY KEY COLLATE NOCASE,
+  user_id TEXT NOT NULL,
+  replaced_by_username TEXT DEFAULT NULL,
+  reason TEXT NOT NULL DEFAULT 'username_claimed'
+    CHECK (reason IN ('username_claimed', 'deleted')),
+  retired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_retired_usernames_user ON retired_usernames (user_id, retired_at DESC);
 
 -- 2FA & Sign-In Methods (managed directly or via Service Binding RPC from myaccount.vz.gay)
 CREATE TABLE IF NOT EXISTS user_2fa_methods (
@@ -134,4 +151,5 @@ INSERT OR IGNORE INTO oauth_clients (
   ('vzbuilder', 'VZ Builder', 'builder.vz.gay', 'Pembuat situs web instan ekosistem VZ', 'Instant website builder in the VZ ecosystem', 'confidential', '["https://builder.vz.gay/api/auth/callback/vz"]', '["openid","profile","email"]', 1),
   ('vzjournal', 'VZ Journal', 'journal.vz.gay', 'Publikasi jurnal ilmiah dan riset terbuka', 'Open scholarly journal publishing platform', 'confidential', '["https://journal.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
   ('vzsupport', 'VZ Support', 'support.vz.gay', 'Pusat bantuan dan tiket dukungan VZ', 'VZ help center and support tickets', 'public', '["https://support.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
-  ('vzwork', 'VZ Work', 'work.vz.gay', 'Ruang kerja tim dan CRM bisnis VZ', 'Team workspace and business CRM', 'public', '["https://work.vz.gay/auth/callback","https://biz.vz.gay/auth/callback"]', '["openid","profile","email"]', 1);
+  ('vzwork', 'VZ Work', 'work.vz.gay', 'Ruang kerja tim dan CRM bisnis VZ', 'Team workspace and business CRM', 'public', '["https://work.vz.gay/auth/callback","https://biz.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
+  ('vznurdb', 'VZ NurDB', 'nurdb.vz.gay', 'Database dan layanan aplikasi VZ NurDB', 'VZ NurDB database and application service', 'public', '["https://nurdb.vz.gay/api/auth/callback"]', '["openid","profile","email"]', 1);

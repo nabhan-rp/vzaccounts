@@ -72,6 +72,10 @@ interface UserRecord {
   id: string;
   username: string;
   vzMail: string;
+  vzMailActivated: boolean;
+  vzMailActivatedAt: string | null;
+  oneTimeUsernameEligible: boolean;
+  oneTimeUsernameClaimedAt: string | null;
   primaryEmail: string;
   primaryEmailVerified: boolean;
   firstName: string;
@@ -219,6 +223,10 @@ function generateOtp6(): string {
 // Production deploys via cloudflare/worker-accounts.ts using Cloudflare D1 & KV.
 // ============================================================================
 const usersById = new Map<string, UserRecord>();
+const retiredUsernames = new Map<
+  string,
+  { username: string; userId: string; replacedByUsername: string | null; reason: string; retiredAt: string }
+>();
 const sessionsByHash = new Map<string, SessionRecord>();
 const regEmailOtps = new Map<string, OtpRecord>();
 const regVerifiedEmails = new Map<string, { email: string; expiresAt: number }>();
@@ -313,6 +321,10 @@ function serializeUserPublic(user: UserRecord) {
     id: user.id,
     username: user.username,
     vzMail: user.vzMail,
+    vzMailActivated: user.vzMailActivated,
+    vzMailActivatedAt: user.vzMailActivatedAt,
+    oneTimeUsernameEligible: user.oneTimeUsernameEligible,
+    oneTimeUsernameClaimedAt: user.oneTimeUsernameClaimedAt,
     primaryEmail: user.primaryEmail,
     primaryEmailVerified: user.primaryEmailVerified,
     firstName: user.firstName,
@@ -479,13 +491,20 @@ async function createServer() {
       let candidate = validateUsername(baseHandle).valid
         ? baseHandle
         : `vz${crypto.randomInt(1000, 9999)}`;
-      while (Array.from(usersById.values()).some((u) => u.username === candidate)) {
+      while (
+        Array.from(usersById.values()).some((u) => u.username === candidate) ||
+        retiredUsernames.has(candidate)
+      ) {
         candidate = `${candidate.slice(0, 24)}${crypto.randomInt(10, 99)}`;
       }
       user = {
         id: `vzu_${crypto.randomBytes(12).toString('base64url')}`,
         username: candidate,
         vzMail: `${candidate}@${VZ_MAIL_DOMAIN}`,
+        vzMailActivated: false,
+        vzMailActivatedAt: null,
+        oneTimeUsernameEligible: true,
+        oneTimeUsernameClaimedAt: null,
         primaryEmail: normalizedEmail,
         primaryEmailVerified: true,
         firstName,
@@ -751,9 +770,18 @@ async function createServer() {
       });
     }
     const taken = Array.from(usersById.values()).some((u) => u.username === check.normalized);
+    if (taken) {
+      return res.json({
+        available: false,
+        reason: 'TAKEN',
+        normalized: check.normalized,
+        vzMail: check.vzMail,
+      });
+    }
+    const retired = retiredUsernames.has(check.normalized);
     return res.json({
-      available: !taken,
-      reason: taken ? 'TAKEN' : undefined,
+      available: !retired,
+      reason: retired ? 'USERNAME_RETIRED' : undefined,
       normalized: check.normalized,
       vzMail: check.vzMail,
     });
@@ -767,7 +795,9 @@ async function createServer() {
     };
     const base = generateUsernameSuggestions(firstName ?? '', middleName ?? '', lastName ?? '');
     const available = base.filter(
-      (candidate) => !Array.from(usersById.values()).some((u) => u.username === candidate)
+      (candidate) =>
+        !Array.from(usersById.values()).some((u) => u.username === candidate) &&
+        !retiredUsernames.has(candidate)
     );
     return res.json({
       suggestions: available.map((u) => ({
@@ -858,6 +888,8 @@ async function createServer() {
       password?: string;
       recoveryPhraseWords?: string[];
       enableRecoveryPhrase?: boolean;
+      activateVzMail?: boolean;
+      vzMailConsentAccepted?: boolean;
     };
 
     if (!body.emailVerificationToken) {
@@ -886,11 +918,19 @@ async function createServer() {
     if (!usernameCheck.valid) {
       return res.status(400).json({ ok: false, error: usernameCheck.reason });
     }
+    if (retiredUsernames.has(usernameCheck.normalized)) {
+      return res.status(409).json({ ok: false, error: 'USERNAME_RETIRED' });
+    }
     const duplicate = Array.from(usersById.values()).some(
       (u) => u.username === usernameCheck.normalized || u.primaryEmail === verified.email
     );
     if (duplicate) {
       return res.status(409).json({ ok: false, error: 'USERNAME_OR_EMAIL_TAKEN' });
+    }
+
+    const activateVzMail = Boolean(body.activateVzMail);
+    if (activateVzMail && !body.vzMailConsentAccepted) {
+      return res.status(400).json({ ok: false, error: 'VZMAIL_CONSENT_REQUIRED' });
     }
 
     const pwCheck = evaluatePasswordStrength(body.password ?? '');
@@ -903,10 +943,15 @@ async function createServer() {
         ? body.recoveryPhraseWords.map((w) => w.trim().toLowerCase())
         : null;
 
+    const nowIso = new Date().toISOString();
     const user: UserRecord = {
       id: `vzu_${crypto.randomBytes(12).toString('base64url')}`,
       username: usernameCheck.normalized,
       vzMail: usernameCheck.vzMail,
+      vzMailActivated: activateVzMail,
+      vzMailActivatedAt: activateVzMail ? nowIso : null,
+      oneTimeUsernameEligible: !activateVzMail,
+      oneTimeUsernameClaimedAt: null,
       primaryEmail: verified.email,
       primaryEmailVerified: true,
       firstName: firstName.slice(0, 64),
@@ -936,7 +981,7 @@ async function createServer() {
       recoveryPhraseEnabled: Boolean(phraseWords),
       passkeys: [],
       socialProviders: [],
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
     };
 
     usersById.set(user.id, user);
@@ -948,6 +993,21 @@ async function createServer() {
       token,
       user: serializeUserPublic(user),
     });
+  });
+
+  app.post('/api/account/vzmail/activate', (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const { acceptTerms } = req.body as { acceptTerms?: boolean };
+    if (acceptTerms !== true) {
+      return res.status(400).json({ ok: false, error: 'VZMAIL_CONSENT_REQUIRED' });
+    }
+    if (!auth.user.vzMailActivated) {
+      auth.user.vzMailActivated = true;
+      auth.user.vzMailActivatedAt = new Date().toISOString();
+    }
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
   });
 
   // ==========================================================================
@@ -1543,6 +1603,8 @@ async function createServer() {
       email: user.primaryEmail,
       email_verified: user.primaryEmailVerified,
       vz_mail: user.vzMail,
+      vz_mail_activated: user.vzMailActivated,
+      one_time_username_eligible: user.oneTimeUsernameEligible,
     });
     const accessToken = await signOidcJwt({
       iss: issuer,
@@ -1587,6 +1649,8 @@ async function createServer() {
       email: user.primaryEmail,
       email_verified: user.primaryEmailVerified,
       vz_mail: user.vzMail,
+      vz_mail_activated: user.vzMailActivated,
+      one_time_username_eligible: user.oneTimeUsernameEligible,
       birthdate: user.birthDate,
       gender: user.gender,
     });

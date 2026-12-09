@@ -119,6 +119,17 @@ export interface Dictionary {
   usernameLabel: string;
   usernameHelper: string;
   vzMailPreviewLabel: string;
+  vzMailReserveNotice: string;
+  vzMailOptInCheckboxPrefix: string;
+  vzMailOptInLaterNote: string;
+  vzMailStatusActive: string;
+  vzMailStatusReserved: string;
+  vzMailActivateAction: string;
+  vzMailModalTitle: string;
+  vzMailModalSubtitle: (vzMail: string) => string;
+  vzMailModalConsentLabel: string;
+  vzMailModalUsernameHint: string;
+  vzMailActivateConfirmBtn: string;
   signupPasswordTitle: string;
   signupPasswordSubtitle: string;
   createPasswordLabel: string;
@@ -251,17 +262,33 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
       'Secara default, tempat lahir, tanggal lahir, dan gender Anda bersifat pribadi dan tidak dibagikan kepada pengguna lain.',
     signupVerifyEmailTitle: 'Gunakan email yang sudah Anda miliki',
     signupVerifyEmailSubtitle:
-      'Verifikasi email aktif Anda terlebih dahulu sebelum membuat Akun VZ dan alamat @imy.li.',
+      'Verifikasi email aktif Anda terlebih dahulu untuk membuat Akun VZ dan mencadangkan nama pengguna Anda.',
     existingEmailLabel: 'Alamat email aktif Anda',
     existingEmailHint: 'Anda perlu mengonfirmasi bahwa email ini milik Anda',
     verifyEmailCodeSent: (email) => `Kode verifikasi 6 digit telah dikirim ke ${email}.`,
     signupUsernameTitle: 'Pilih nama pengguna Anda',
     signupUsernameSubtitle:
-      'Nama pengguna Anda akan terhubung otomatis dengan alamat email VZ Mail (@imy.li).',
+      'Nama pengguna Anda otomatis mencadangkan alamat @imy.li agar tidak bisa dipakai orang lain.',
     chooseOwnUsername: 'Buat nama pengguna Anda sendiri',
     usernameLabel: 'Nama pengguna',
     usernameHelper: 'Gunakan 3–32 karakter: huruf kecil, angka, titik, garis bawah, atau tanda hubung.',
-    vzMailPreviewLabel: 'Alamat VZ Mail Anda',
+    vzMailPreviewLabel: 'Handle & cadangan VZ Mail',
+    vzMailReserveNotice:
+      'Alamat @imy.li Anda aman dicadangkan khusus untuk akun ini. Kotak masuk VZ Mail baru aktif jika Anda memilih untuk mengaktifkannya.',
+    vzMailOptInCheckboxPrefix: 'Aktifkan kotak masuk VZ Mail sekarang dan setujui',
+    vzMailOptInLaterNote:
+      'Opsional — jika tidak dicentang, Anda tetap bisa mengaktifkan VZ Mail kapan saja nanti di mail.vz.gay.',
+    vzMailStatusActive: 'Aktif',
+    vzMailStatusReserved: 'Dicadangkan · Belum diaktifkan',
+    vzMailActivateAction: 'Aktifkan',
+    vzMailModalTitle: 'Aktifkan kotak masuk VZ Mail',
+    vzMailModalSubtitle: (vzMail) =>
+      `Alamat ${vzMail} sudah dicadangkan untuk Akun VZ Anda. Setujui ketentuan berikut untuk mengaktifkan layanan VZ Mail.`,
+    vzMailModalConsentLabel:
+      'Saya menyetujui Persyaratan Layanan dan Kebijakan Privasi VZ untuk mengaktifkan kotak masuk VZ Mail ini.',
+    vzMailModalUsernameHint:
+      'Tips: Akun Anda masih memiliki 1× kesempatan mengubah nama pengguna sebelum mengaktifkan kotak masuk permanen di',
+    vzMailActivateConfirmBtn: 'Aktifkan VZ Mail',
     signupPasswordTitle: 'Buat sandi yang kuat',
     signupPasswordSubtitle:
       'Buat sandi yang aman dengan campuran huruf, angka, dan simbol.',
@@ -403,17 +430,33 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
       'By default, your birth details and gender remain private and are not shared with other people.',
     signupVerifyEmailTitle: 'Use your existing email',
     signupVerifyEmailSubtitle:
-      'Verify your existing email address first before creating your VZ Account and @imy.li mailbox.',
+      'Verify your existing email address first to create your VZ Account and reserve your username.',
     existingEmailLabel: 'Your existing email address',
     existingEmailHint: 'You need to confirm this email belongs to you',
     verifyEmailCodeSent: (email) => `A 6-digit verification code was sent to ${email}.`,
     signupUsernameTitle: 'Choose your username',
     signupUsernameSubtitle:
-      'Your username automatically reserves your matching VZ Mail address (@imy.li).',
+      'Your username reserves your matching @imy.li handle so nobody else can claim it.',
     chooseOwnUsername: 'Create your own username',
     usernameLabel: 'Username',
     usernameHelper: 'Use 3–32 characters: lowercase letters, numbers, dots, underscores, or hyphens.',
-    vzMailPreviewLabel: 'Your VZ Mail address',
+    vzMailPreviewLabel: 'Handle & reserved VZ Mail',
+    vzMailReserveNotice:
+      'Your @imy.li address is reserved exclusively for this account. Your VZ Mail inbox only turns on when you choose to opt in.',
+    vzMailOptInCheckboxPrefix: 'Activate my VZ Mail inbox now and agree to the',
+    vzMailOptInLaterNote:
+      'Optional — leave unchecked to activate VZ Mail later anytime at mail.vz.gay.',
+    vzMailStatusActive: 'Active',
+    vzMailStatusReserved: 'Reserved · Not activated yet',
+    vzMailActivateAction: 'Activate',
+    vzMailModalTitle: 'Activate VZ Mail inbox',
+    vzMailModalSubtitle: (vzMail) =>
+      `${vzMail} is reserved for your VZ Account. Accept the terms below to activate your VZ Mail mailbox.`,
+    vzMailModalConsentLabel:
+      'I agree to the VZ Terms of Service and Privacy Policy to activate this VZ Mail inbox.',
+    vzMailModalUsernameHint:
+      'Tip: Your account still has a one-time username change available before activating a permanent inbox at',
+    vzMailActivateConfirmBtn: 'Activate VZ Mail',
     signupPasswordTitle: 'Create a strong password',
     signupPasswordSubtitle:
       'Create a secure password with a mix of letters, numbers, and symbols.',

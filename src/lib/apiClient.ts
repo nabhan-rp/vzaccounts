@@ -18,6 +18,10 @@ export interface PublicUser {
   id: string;
   username: string;
   vzMail: string;
+  vzMailActivated: boolean;
+  vzMailActivatedAt: string | null;
+  oneTimeUsernameEligible: boolean;
+  oneTimeUsernameClaimedAt: string | null;
   primaryEmail: string;
   primaryEmailVerified: boolean;
   firstName: string;
@@ -133,6 +137,10 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     CONSECUTIVE_SEPARATOR: 'Hindari penggunaan dua tanda baca berurutan.',
     RESERVED: 'Nama pengguna ini dicadangkan dan tidak dapat digunakan.',
     TAKEN: 'Nama pengguna ini sudah digunakan. Pilih nama lain.',
+    USERNAME_RETIRED: 'Nama pengguna ini telah dipensiunkan secara permanen dan tidak dapat digunakan lagi.',
+    SLUG_RETIRED: 'Nama pengguna ini telah dipensiunkan secara permanen dan tidak dapat digunakan lagi.',
+    USERNAME_CLAIM_NOT_ELIGIBLE: 'Hak ganti nama pengguna 1× untuk akun ini sudah digunakan atau tidak tersedia.',
+    VZMAIL_CONSENT_REQUIRED: 'Centang persetujuan Persyaratan Layanan dan Kebijakan Privasi untuk mengaktifkan VZ Mail.',
     USERNAME_OR_EMAIL_TAKEN: 'Nama pengguna atau email tersebut sudah terdaftar.',
     WEAK_PASSWORD: 'Gunakan minimal 8 karakter yang mencakup huruf dan angka.',
     CHALLENGE_EXPIRED: 'Sesi verifikasi telah berakhir. Silakan masuk kembali.',
@@ -176,6 +184,10 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     CONSECUTIVE_SEPARATOR: 'Avoid consecutive punctuation characters.',
     RESERVED: 'This username is reserved and unavailable.',
     TAKEN: 'That username is already taken. Try another.',
+    USERNAME_RETIRED: 'This username has been permanently retired and cannot be reused.',
+    SLUG_RETIRED: 'This username has been permanently retired and cannot be reused.',
+    USERNAME_CLAIM_NOT_ELIGIBLE: 'The one-time username change has already been used or is unavailable.',
+    VZMAIL_CONSENT_REQUIRED: 'Please accept the Terms of Service and Privacy Policy to activate VZ Mail.',
     USERNAME_OR_EMAIL_TAKEN: 'That username or email is already registered.',
     WEAK_PASSWORD: 'Use at least 8 characters with letters and numbers.',
     CHALLENGE_EXPIRED: 'Your verification session expired. Please sign in again.',

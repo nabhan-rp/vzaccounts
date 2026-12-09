@@ -64,10 +64,11 @@ export function RegisterFlow({
   const [previewCode, setPreviewCode] = useState<string | null>(null);
   const [emailVerificationToken, setEmailVerificationToken] = useState('');
 
-  // Step 4: Username & @imy.li
+  // Step 4: Username & reserved @imy.li (optional VZ Mail opt-in)
   const [suggestions, setSuggestions] = useState<Array<{ username: string; vzMail: string }>>([]);
   const [selectedMode, setSelectedMode] = useState<string>('custom');
   const [customUsername, setCustomUsername] = useState('');
+  const [activateVzMail, setActivateVzMail] = useState(false);
   const [usernameStatus, setUsernameStatus] = useState<{
     checked: boolean;
     available: boolean;
@@ -305,6 +306,8 @@ export function RegisterFlow({
           password,
           recoveryPhraseWords: enableRecoveryPhrase ? recoveryWords : undefined,
           enableRecoveryPhrase,
+          activateVzMail,
+          vzMailConsentAccepted: activateVzMail,
         },
       }
     );
@@ -648,14 +651,52 @@ export function RegisterFlow({
           )}
 
           {chosenUsername && validateUsername(chosenUsername).valid && (
-            <p className="pt-1 text-xs text-[#444746]">
-              <span className="font-medium text-[#1F1F1F]">{t.vzMailPreviewLabel}: </span>
-              <span>{validateUsername(chosenUsername).vzMail}</span>
-              <span aria-hidden="true" className="mx-1.5">
-                ·
-              </span>
-              <span>@{validateUsername(chosenUsername).normalized}</span>
-            </p>
+            <div className="space-y-3 pt-1">
+              <p className="text-xs text-[#444746]">
+                <span className="font-medium text-[#1F1F1F]">{t.vzMailPreviewLabel}: </span>
+                <span className="font-mono">{validateUsername(chosenUsername).vzMail}</span>
+                <span aria-hidden="true" className="mx-1.5">
+                  ·
+                </span>
+                <span className="font-mono">@{validateUsername(chosenUsername).normalized}</span>
+              </p>
+
+              <div className="rounded-xl border border-[#E0E2E0] bg-[#F8FAFD] px-3.5 py-3 space-y-2">
+                <p className="text-xs leading-relaxed text-[#444746]">{t.vzMailReserveNotice}</p>
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs leading-relaxed text-[#1F1F1F]">
+                  <input
+                    type="checkbox"
+                    checked={activateVzMail}
+                    onChange={(e) => setActivateVzMail(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded accent-[#0B57D0]"
+                  />
+                  <span>
+                    {t.vzMailOptInCheckboxPrefix}{' '}
+                    <a
+                      href="https://vz.gay/legal/terms"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-[#0B57D0] hover:underline"
+                    >
+                      {t.footerTerms}
+                    </a>{' '}
+                    &amp;{' '}
+                    <a
+                      href="https://vz.gay/legal/privacy"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-[#0B57D0] hover:underline"
+                    >
+                      {t.footerPrivacy}
+                    </a>
+                    .
+                  </span>
+                </label>
+                <p className="text-[11px] leading-relaxed text-[#5F6368]">
+                  {t.vzMailOptInLaterNote}
+                </p>
+              </div>
+            </div>
           )}
 
           <div className="flex items-center justify-between pt-4">

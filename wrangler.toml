@@ -79,12 +79,12 @@ id = "REPLACE_WITH_SESSION_KV_ID"
 # bucket_name = "vzaccounts-avatars"
 
 # 5. Cloudflare Workers Service Bindings (zero-latency internal RPC between VZ Workers)
-#    Active binding to existing VZ Mail Worker (`vzmail`) strictly for `@imy.li` user mailbox onboarding:
-[[services]]
-binding = "VZMAIL"
-service = "vzmail"
-
-#    Prepared bindings for upcoming dedicated Workers (uncomment once deployed):
+#    All downstream bindings are optional — uncomment once each target Worker is migrated/deployed.
+#    VZMAIL is ONLY invoked when a user explicitly opts in to activate `@imy.li` (never auto-provisioned):
+# [[services]]
+# binding = "VZMAIL"
+# service = "vzmail"
+#
 # [[services]]
 # binding = "VZDASHBOARD"
 # service = "vzdashboard"

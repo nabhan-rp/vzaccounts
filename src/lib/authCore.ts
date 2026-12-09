@@ -653,6 +653,19 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
   },
+  {
+    clientId: 'vznurdb',
+    name: 'VZ NurDB',
+    domain: 'nurdb.vz.gay',
+    description: {
+      id: 'Database dan layanan aplikasi VZ NurDB',
+      en: 'VZ NurDB database and application service',
+    },
+    clientType: 'public',
+    redirectUris: ['https://nurdb.vz.gay/api/auth/callback'],
+    allowedScopes: ['openid', 'profile', 'email'],
+    firstParty: true,
+  },
 ];
 
 export function validateOAuthRedirect(
@@ -691,4 +704,69 @@ export function validatePhoneNumber(raw: string): { valid: boolean; normalized: 
       ? cleaned
       : `+${cleaned}`;
   return { valid: true, normalized };
+}
+
+export interface OneTimeUsernameClaimInput {
+  currentUsername: string;
+  candidateUsername: string;
+  oneTimeEligible: boolean;
+  takenByAnotherUser: boolean;
+  isRetiredTombstone: boolean;
+}
+
+export interface OneTimeUsernameClaimResult {
+  allowed: boolean;
+  reason?: string;
+  normalized: string;
+  vzMail: string;
+  retireOldUsername: string | null;
+}
+
+export function evaluateOneTimeUsernameClaim(
+  input: OneTimeUsernameClaimInput
+): OneTimeUsernameClaimResult {
+  const current = sanitizeUsername(input.currentUsername);
+  const check = validateUsername(input.candidateUsername);
+  if (!input.oneTimeEligible) {
+    return {
+      allowed: false,
+      reason: 'USERNAME_CLAIM_NOT_ELIGIBLE',
+      normalized: check.normalized,
+      vzMail: check.vzMail,
+      retireOldUsername: null,
+    };
+  }
+  if (!check.valid) {
+    return {
+      allowed: false,
+      reason: check.reason,
+      normalized: check.normalized,
+      vzMail: check.vzMail,
+      retireOldUsername: null,
+    };
+  }
+  if (check.normalized !== current && input.isRetiredTombstone) {
+    return {
+      allowed: false,
+      reason: 'USERNAME_RETIRED',
+      normalized: check.normalized,
+      vzMail: check.vzMail,
+      retireOldUsername: null,
+    };
+  }
+  if (check.normalized !== current && input.takenByAnotherUser) {
+    return {
+      allowed: false,
+      reason: 'TAKEN',
+      normalized: check.normalized,
+      vzMail: check.vzMail,
+      retireOldUsername: null,
+    };
+  }
+  return {
+    allowed: true,
+    normalized: check.normalized,
+    vzMail: check.vzMail,
+    retireOldUsername: check.normalized !== current ? current : null,
+  };
 }

@@ -432,6 +432,26 @@ test('plug-and-play social OAuth engine detects config and builds authorize URLs
   assert.equal(parseSocialGender('male'), 'male');
   assert.equal(parseSocialGender('Female'), 'female');
   assert.equal(parseSocialGender('other'), undefined);
+
+  // Verify TikTok custom scopes (optional user.info.profile)
+  const ttWithProfileUrl = buildProviderAuthorizeUrl(
+    'tiktok',
+    {
+      ...fullEnv,
+      TIKTOK_SCOPES: 'user.info.basic,user.info.profile',
+    },
+    {
+      state: 'st_tt',
+      codeChallenge: 'cc_tt',
+      redirectUri: 'https://accounts.vz.gay/api/auth/social/tiktok/callback',
+      deviceId: 'dev_tt',
+    }
+  );
+  assert.ok(ttWithProfileUrl);
+  assert.equal(
+    new URL(ttWithProfileUrl!).searchParams.get('scope'),
+    'user.info.basic,user.info.profile'
+  );
 });
 
 test('OIDC client registration validator enforces strict ID, HTTPS redirect URI, and scope rules', () => {

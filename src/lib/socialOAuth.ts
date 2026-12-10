@@ -49,6 +49,7 @@ export interface SocialEnvSource {
   MICROSOFT_CLIENT_SECRET?: string;
   TIKTOK_CLIENT_KEY?: string;
   TIKTOK_CLIENT_SECRET?: string;
+  TIKTOK_SCOPES?: string;
   AMAZON_CLIENT_ID?: string;
   AMAZON_CLIENT_SECRET?: string;
   YAHOO_CLIENT_ID?: string;
@@ -360,16 +361,21 @@ export function buildProviderAuthorizeUrl(
       authUrl.searchParams.set('prompt', 'select_account');
       return authUrl.toString();
 
-    case 'tiktok':
+    case 'tiktok': {
       authUrl = new URL('https://www.tiktok.com/v2/auth/authorize/');
       authUrl.searchParams.set('client_key', creds.clientId);
       authUrl.searchParams.set('redirect_uri', params.redirectUri);
       authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('scope', 'user.info.basic');
+      const tiktokScopes =
+        env.TIKTOK_SCOPES && env.TIKTOK_SCOPES.trim()
+          ? env.TIKTOK_SCOPES.trim()
+          : 'user.info.basic';
+      authUrl.searchParams.set('scope', tiktokScopes);
       authUrl.searchParams.set('state', params.state);
       authUrl.searchParams.set('code_challenge', params.codeChallenge);
       authUrl.searchParams.set('code_challenge_method', 'S256');
       return authUrl.toString();
+    }
 
     case 'amazon':
       authUrl = new URL('https://www.amazon.com/ap/oa');
@@ -872,12 +878,32 @@ export async function exchangeProviderCodeForProfile(
           return { ok: false, error: 'SOCIAL_LOGIN_FAILED' };
         }
 
-        const userResp = await fetch(
-          'https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,display_name,username',
+        const tiktokScopes =
+          env.TIKTOK_SCOPES && env.TIKTOK_SCOPES.trim()
+            ? env.TIKTOK_SCOPES.trim()
+            : 'user.info.basic';
+        const includeUsernameField = tiktokScopes
+          .split(',')
+          .map((s) => s.trim())
+          .includes('user.info.profile');
+        const primaryFields = includeUsernameField
+          ? 'open_id,union_id,display_name,username'
+          : 'open_id,union_id,display_name';
+
+        let userResp = await fetch(
+          `https://open.tiktokapis.com/v2/user/info/?fields=${primaryFields}`,
           {
             headers: { Authorization: `Bearer ${tokenJson.access_token}` },
           }
         );
+        if (!userResp.ok && includeUsernameField) {
+          userResp = await fetch(
+            'https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,display_name',
+            {
+              headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+            }
+          );
+        }
         let displayName = 'Pengguna TikTok';
         let username = '';
         let sub = tokenJson.open_id;

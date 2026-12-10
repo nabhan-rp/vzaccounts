@@ -158,11 +158,13 @@ npx wrangler secret put MICROSOFT_CLIENT_SECRET  # Client secret Value
 TikTok menggunakan parameter `client_key` (bukan `client_id`), PKCE S256, dan scope `user.info.basic`. Karena TikTok tidak membagikan alamat email pada scope dasar, backend VZ Accounts otomatis membuat identitas email terisolasi berbasis `union_id`/`open_id` dan menautkannya secara aman ke `social_identities`.
 
 1. Buka **[TikTok for Developers](https://developers.tiktok.com/apps/)** → **Create an app** (tipe **Web**).
-2. Tambahkan produk **Login Kit** dan pastikan scope **`user.info.basic`** aktif.
-3. Pada **Login Kit → Web → Redirect URI**, tambahkan:
-   - `https://accounts.vz.gay/api/auth/social/tiktok/callback`
-4. Isi **Terms of Service** (`https://vz.gay/legal/terms`) dan **Privacy Policy** (`https://vz.gay/legal/privacy`), lalu ajukan review untuk mode produksi (selama sandbox, akun tester yang didaftarkan bisa langsung dipakai).
-5. Simpan **Client Key** dan **Client Secret**:
+2. Jika domain `accounts.vz.gay` belum di-deploy sehingga belum bisa merekam video demo *Production*, aktifkan tab **Sandbox** di bagian atas terlebih dahulu:
+   - Pada **Basic information**: isi App icon (`1024x1024`), Category, Description, Terms (`https://vz.gay/legal/terms`), Privacy (`https://vz.gay/legal/privacy`), dan centang **Web** (`https://accounts.vz.gay`).
+   - Pada **Products**, klik **Add products → Login Kit** — otomatis mengaktifkan **`user.info.basic`** dan memunculkan kolom **Web → Redirect URI**: isi `https://accounts.vz.gay/api/auth/social/tiktok/callback`.
+   - *(Opsional)* Scope `user.info.profile` hanya perlu jika ingin mengambil `@username` TikTok sekaligus (atur `TIKTOK_SCOPES="user.info.basic,user.info.profile"`); jika tidak, cukup `user.info.basic` saja.
+   - Daftarkan akun TikTok pribadi Anda di **Target Users**, lalu klik **Apply changes** (kunci Sandbox langsung siap dipakai tanpa video demo).
+3. Setelah `accounts.vz.gay` live, verifikasi domain di **URL properties**, rekam video demo `.mp4` di Sandbox, unggah di tab **Production → App review**, lalu **Submit for review**.
+4. Simpan **Client Key** dan **Client Secret**:
 ```bash
 npx wrangler secret put TIKTOK_CLIENT_KEY
 npx wrangler secret put TIKTOK_CLIENT_SECRET

@@ -21,6 +21,7 @@ import {
   verifyRecoveryPhraseWords,
   verifyTotpCode,
 } from './authCore';
+import { checkReservedUsername } from './reservedUsernames';
 import {
   OAUTH_SOCIAL_PROVIDERS,
   buildProviderAuthorizeUrl,
@@ -30,16 +31,85 @@ import {
   type SocialEnvSource,
 } from './socialOAuth';
 
-test('username validation enforces rules and blocks vzmail reserved handles', () => {
-  assert.equal(validateUsername('nabhan.rp').valid, true);
-  assert.equal(validateUsername('nabhan.rp').vzMail, 'nabhan.rp@imy.li');
+test('username validation enforces rules and blocks vzbuilder/vzmail reserved & anti-abuse handles', () => {
+  assert.equal(validateUsername('budi.santoso').valid, true);
+  assert.equal(validateUsername('budi.santoso').vzMail, 'budi.santoso@imy.li');
+  assert.equal(validateUsername('nadia_putri26').valid, true);
 
-  // Reserved handles synchronized with vzmail & vzmenfess
-  assert.equal(validateUsername('admin').valid, false);
-  assert.equal(validateUsername('admin').reason, 'RESERVED');
-  assert.equal(validateUsername('postmaster').valid, false);
-  assert.equal(validateUsername('vz_mail').reason, 'RESERVED');
-  assert.equal(validateUsername('support').reason, 'RESERVED');
+  // Reserved handles synchronized with vzmail, vzmenfess & vzbuilder/lib/domainRules.ts
+  const blockedSamples = [
+    // Mail RFC & Admin/Auth
+    'admin',
+    'postmaster',
+    'support',
+    'security',
+    'auth0',
+    'cpanel',
+    'login.verify',
+    'admin_panel',
+    // Infrastructure & DNS patterns
+    'cname',
+    'dmarc',
+    'turnstile',
+    'ns1',
+    'api2',
+    'www3',
+    'app-status',
+    '123456',
+    // VZ Ecosystem & Founder Anti-Impersonation
+    'vz_mail',
+    'vz-builder',
+    'vz.official',
+    'nabhan',
+    'nabhan.rp',
+    'wisatamasalalu',
+    'my.wisatamasalalu',
+    'jajanserver',
+    // Government & Public Institutions
+    'polri',
+    'polri.resmi',
+    'kemenkeu',
+    'komdigi',
+    'mahkamah.agung',
+    'tni_ad',
+    'bpjs',
+    'coretax',
+    'cekbansos',
+    // Public Figures
+    'jokowi',
+    'jokowi_id',
+    'prabowo',
+    'soekarno',
+    'srimulyani',
+    // Finance, Banks, Fintech & Major Brands
+    'bca',
+    'bca.resmi',
+    'my_bca',
+    'brimo',
+    'gopay',
+    'shopee',
+    'google',
+    'whatsapp.official',
+    'openai',
+    'cloudflare',
+    // Illegal Content, Gambling & Phishing
+    'slotgacor88',
+    'maxwin777',
+    'judol_pro',
+    'phishing',
+    'undian.resmi',
+  ];
+
+  for (const handle of blockedSamples) {
+    const res = validateUsername(handle);
+    assert.equal(res.valid, false, `Expected "${handle}" to be blocked`);
+    assert.equal(res.reason, 'RESERVED', `Expected "${handle}" reason to be RESERVED`);
+  }
+
+  // Punycode prefix blocked by both format rule and reserved pattern guard
+  assert.equal(validateUsername('xn--phish').valid, false);
+  assert.equal(checkReservedUsername('xn--phish').isReserved, true);
+  assert.equal(checkReservedUsername('xn--phish').ruleId, 'punycode');
 
   // Format constraints
   assert.equal(validateUsername('ab').reason, 'TOO_SHORT');
@@ -194,8 +264,8 @@ test('phone number normalization converts Indonesian 08xx to +628xx', () => {
 
 test('one-time username claim enforces eligibility and retired tombstone anti-reuse', () => {
   const deniedIneligible = evaluateOneTimeUsernameClaim({
-    currentUsername: 'nabhan4821',
-    candidateUsername: 'nabhan.rp',
+    currentUsername: 'user4821',
+    candidateUsername: 'raka.wijaya',
     oneTimeEligible: false,
     takenByAnotherUser: false,
     isRetiredTombstone: false,
@@ -204,7 +274,7 @@ test('one-time username claim enforces eligibility and retired tombstone anti-re
   assert.equal(deniedIneligible.reason, 'USERNAME_CLAIM_NOT_ELIGIBLE');
 
   const deniedRetired = evaluateOneTimeUsernameClaim({
-    currentUsername: 'nabhan4821',
+    currentUsername: 'user4821',
     candidateUsername: 'old.handle',
     oneTimeEligible: true,
     takenByAnotherUser: false,
@@ -214,7 +284,7 @@ test('one-time username claim enforces eligibility and retired tombstone anti-re
   assert.equal(deniedRetired.reason, 'USERNAME_RETIRED');
 
   const deniedTaken = evaluateOneTimeUsernameClaim({
-    currentUsername: 'nabhan4821',
+    currentUsername: 'user4821',
     candidateUsername: 'nadia.putri',
     oneTimeEligible: true,
     takenByAnotherUser: true,
@@ -223,17 +293,27 @@ test('one-time username claim enforces eligibility and retired tombstone anti-re
   assert.equal(deniedTaken.allowed, false);
   assert.equal(deniedTaken.reason, 'TAKEN');
 
+  const deniedReserved = evaluateOneTimeUsernameClaim({
+    currentUsername: 'user4821',
+    candidateUsername: 'bca.official',
+    oneTimeEligible: true,
+    takenByAnotherUser: false,
+    isRetiredTombstone: false,
+  });
+  assert.equal(deniedReserved.allowed, false);
+  assert.equal(deniedReserved.reason, 'RESERVED');
+
   const okClaim = evaluateOneTimeUsernameClaim({
-    currentUsername: 'nabhan4821',
-    candidateUsername: 'nabhan.rp',
+    currentUsername: 'user4821',
+    candidateUsername: 'raka.wijaya',
     oneTimeEligible: true,
     takenByAnotherUser: false,
     isRetiredTombstone: false,
   });
   assert.equal(okClaim.allowed, true);
-  assert.equal(okClaim.normalized, 'nabhan.rp');
-  assert.equal(okClaim.vzMail, 'nabhan.rp@imy.li');
-  assert.equal(okClaim.retireOldUsername, 'nabhan4821');
+  assert.equal(okClaim.normalized, 'raka.wijaya');
+  assert.equal(okClaim.vzMail, 'raka.wijaya@imy.li');
+  assert.equal(okClaim.retireOldUsername, 'user4821');
 });
 
 test('plug-and-play social OAuth engine detects config and builds authorize URLs for all 13 providers', () => {

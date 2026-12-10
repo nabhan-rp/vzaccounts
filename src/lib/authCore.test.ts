@@ -13,6 +13,7 @@ import {
   generateUsernameSuggestions,
   isValidExternalEmail,
   validateBirthDate,
+  validateOAuthClientRegistration,
   validateOAuthRedirect,
   validatePhoneNumber,
   validateUsername,
@@ -320,4 +321,84 @@ test('plug-and-play social OAuth engine detects config and builds authorize URLs
       assert.equal(parsed.searchParams.get('code_challenge'), 'pkce_challenge_123');
     }
   }
+});
+
+test('OIDC client registration validator enforces strict ID, HTTPS redirect URI, and scope rules', () => {
+  const valid = validateOAuthClientRegistration({
+    clientId: ' VZStore ',
+    clientName: 'VZ Store',
+    serviceDomain: 'https://store.vz.gay/path',
+    clientType: 'confidential',
+    redirectUris: [
+      'https://store.vz.gay/api/auth/callback',
+      'https://store.vz.gay/api/auth/callback',
+      'http://localhost:3000/api/auth/callback',
+    ],
+    allowedScopes: ['profile', 'email'],
+    firstParty: true,
+    ownerUserId: 'vzu_owner_1',
+  });
+  assert.equal(valid.valid, true);
+  if (valid.valid) {
+    assert.equal(valid.client.clientId, 'vzstore');
+    assert.equal(valid.client.serviceDomain, 'store.vz.gay');
+    assert.equal(valid.client.clientType, 'confidential');
+    assert.deepEqual(valid.client.redirectUris, [
+      'https://store.vz.gay/api/auth/callback',
+      'http://localhost:3000/api/auth/callback',
+    ]);
+    assert.deepEqual(valid.client.allowedScopes, ['openid', 'profile', 'email']);
+    assert.equal(valid.client.firstParty, true);
+    assert.equal(valid.client.ownerUserId, 'vzu_owner_1');
+  }
+
+  // Reject invalid clientId
+  const badId = validateOAuthClientRegistration({
+    clientId: '../evil',
+    clientName: 'Bad',
+    serviceDomain: 'evil.vz.gay',
+    redirectUris: ['https://evil.vz.gay/cb'],
+  });
+  assert.equal(badId.valid, false);
+  if (!badId.valid) assert.equal(badId.reason, 'INVALID_CLIENT_ID');
+
+  // Reject insecure http:// non-localhost redirect URI
+  const insecureUri = validateOAuthClientRegistration({
+    clientId: 'vzapp1',
+    clientName: 'VZ App',
+    serviceDomain: 'app.vz.gay',
+    redirectUris: ['http://app.vz.gay/callback'],
+  });
+  assert.equal(insecureUri.valid, false);
+  if (!insecureUri.valid) assert.equal(insecureUri.reason, 'INSECURE_REDIRECT_URI');
+
+  // Reject wildcard and fragment redirect URIs
+  const wildcardUri = validateOAuthClientRegistration({
+    clientId: 'vzapp2',
+    clientName: 'VZ App',
+    serviceDomain: 'app.vz.gay',
+    redirectUris: ['https://*.vz.gay/callback'],
+  });
+  assert.equal(wildcardUri.valid, false);
+  if (!wildcardUri.valid) assert.equal(wildcardUri.reason, 'INVALID_REDIRECT_URI');
+
+  const fragmentUri = validateOAuthClientRegistration({
+    clientId: 'vzapp3',
+    clientName: 'VZ App',
+    serviceDomain: 'app.vz.gay',
+    redirectUris: ['https://app.vz.gay/callback#frag'],
+  });
+  assert.equal(fragmentUri.valid, false);
+  if (!fragmentUri.valid) assert.equal(fragmentUri.reason, 'REDIRECT_URI_FRAGMENT_NOT_ALLOWED');
+
+  // Reject unsupported scopes
+  const badScope = validateOAuthClientRegistration({
+    clientId: 'vzapp4',
+    clientName: 'VZ App',
+    serviceDomain: 'app.vz.gay',
+    redirectUris: ['https://app.vz.gay/callback'],
+    allowedScopes: ['openid', 'admin.root'],
+  });
+  assert.equal(badScope.valid, false);
+  if (!badScope.valid) assert.equal(badScope.reason, 'UNSUPPORTED_SCOPE');
 });

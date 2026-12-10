@@ -23,6 +23,7 @@ import type {
   CfSendEmail,
 } from './cf-types';
 import {
+  PROTECTED_CORE_OAUTH_CLIENT_IDS,
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
   base64UrlEncode,
   buildTotpOtpauthUri,
@@ -36,6 +37,7 @@ import {
   normalizeRecoveryPhrase,
   sanitizeUsername,
   validateBirthDate,
+  validateOAuthClientRegistration,
   validateOAuthRedirect,
   validatePhoneNumber,
   validateUsername,
@@ -590,6 +592,58 @@ interface ResolvedOAuthClient extends VzOAuthClient {
   clientSecretHash: string | null;
 }
 
+interface OAuthClientDbRow {
+  client_id: string;
+  client_name: string;
+  service_domain: string;
+  description_id: string;
+  description_en: string;
+  client_type: 'public' | 'confidential';
+  client_secret_hash: string | null;
+  redirect_uris_json: string;
+  allowed_scopes_json: string;
+  first_party: number;
+  owner_user_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+function serializeOAuthClientAdminRow(row: OAuthClientDbRow) {
+  let redirectUris: string[] = [];
+  let allowedScopes: string[] = ['openid', 'profile', 'email'];
+  try {
+    const parsedUris = JSON.parse(row.redirect_uris_json);
+    if (Array.isArray(parsedUris)) {
+      redirectUris = parsedUris.filter((u): u is string => typeof u === 'string');
+    }
+  } catch {
+    redirectUris = [];
+  }
+  try {
+    const parsedScopes = JSON.parse(row.allowed_scopes_json);
+    if (Array.isArray(parsedScopes)) {
+      allowedScopes = parsedScopes.filter((s): s is string => typeof s === 'string');
+    }
+  } catch {
+    allowedScopes = ['openid', 'profile', 'email'];
+  }
+  return {
+    clientId: row.client_id,
+    clientName: row.client_name,
+    serviceDomain: row.service_domain,
+    descriptionId: row.description_id,
+    descriptionEn: row.description_en,
+    clientType: row.client_type === 'confidential' ? ('confidential' as const) : ('public' as const),
+    hasClientSecret: Boolean(row.client_secret_hash && row.client_secret_hash.trim().length > 0),
+    redirectUris,
+    allowedScopes,
+    firstParty: Boolean(row.first_party),
+    ownerUserId: row.owner_user_id ?? null,
+    createdAt: row.created_at ?? null,
+    updatedAt: row.updated_at ?? row.created_at ?? null,
+  };
+}
+
 async function loadOAuthClientById(
   env: Env,
   clientId: string
@@ -1044,6 +1098,353 @@ export default {
         if (!user) return json({ ok: false, error: 'NOT_FOUND' }, 404);
         return json({ ok: true, profile: user });
       }
+
+      // ----------------------------------------------------------------------
+      // Internal OIDC Client Registry RPCs (for dev.vz.gay & platform.vz.gay)
+      // ----------------------------------------------------------------------
+      if (path === '/internal/v1/oauth-clients' && request.method === 'GET') {
+        const firstPartyParam = url.searchParams.get('firstParty');
+        const ownerUserIdParam = url.searchParams.get('ownerUserId')?.trim() || '';
+        const searchParam = url.searchParams.get('search')?.trim().toLowerCase() || '';
+
+        const conditions: string[] = [];
+        const bindings: unknown[] = [];
+
+        if (firstPartyParam === '1' || firstPartyParam === 'true') {
+          conditions.push('first_party = 1');
+        } else if (firstPartyParam === '0' || firstPartyParam === 'false') {
+          conditions.push('first_party = 0');
+        }
+        if (ownerUserIdParam) {
+          conditions.push('owner_user_id = ?');
+          bindings.push(ownerUserIdParam);
+        }
+        if (searchParam) {
+          conditions.push(
+            '(LOWER(client_id) LIKE ? OR LOWER(client_name) LIKE ? OR LOWER(service_domain) LIKE ?)'
+          );
+          const like = `%${searchParam}%`;
+          bindings.push(like, like, like);
+        }
+
+        const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+        const query = `SELECT client_id, client_name, service_domain, description_id, description_en,
+                              client_type, client_secret_hash, redirect_uris_json, allowed_scopes_json,
+                              first_party, owner_user_id, created_at, updated_at
+                       FROM oauth_clients ${whereClause}
+                       ORDER BY first_party DESC, created_at DESC
+                       LIMIT 200`;
+        const res = await env.AUTH_DB.prepare(query)
+          .bind(...bindings)
+          .all<OAuthClientDbRow>();
+        return json(
+          {
+            ok: true,
+            clients: (res.results ?? []).map(serializeOAuthClientAdminRow),
+          },
+          200,
+          { 'Cache-Control': 'no-store' }
+        );
+      }
+
+      if (path.startsWith('/internal/v1/oauth-clients/') && request.method === 'GET') {
+        let rawClientId = '';
+        try {
+          rawClientId = decodeURIComponent(path.slice('/internal/v1/oauth-clients/'.length))
+            .trim()
+            .toLowerCase();
+        } catch {
+          return json({ ok: false, error: 'INVALID_CLIENT_ID' }, 400);
+        }
+        if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(rawClientId)) {
+          return json({ ok: false, error: 'INVALID_CLIENT_ID' }, 400);
+        }
+        const row = await env.AUTH_DB.prepare(
+          `SELECT client_id, client_name, service_domain, description_id, description_en,
+                  client_type, client_secret_hash, redirect_uris_json, allowed_scopes_json,
+                  first_party, owner_user_id, created_at, updated_at
+           FROM oauth_clients WHERE client_id = ? LIMIT 1`
+        )
+          .bind(rawClientId)
+          .first<OAuthClientDbRow>();
+        if (!row) return json({ ok: false, error: 'CLIENT_NOT_FOUND' }, 404);
+        return json({ ok: true, client: serializeOAuthClientAdminRow(row) }, 200, {
+          'Cache-Control': 'no-store',
+        });
+      }
+
+      if (path === '/internal/v1/oauth-clients/upsert' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          clientId?: string;
+          clientName?: string;
+          serviceDomain?: string;
+          descriptionId?: string;
+          descriptionEn?: string;
+          clientType?: 'public' | 'confidential';
+          redirectUris?: string[];
+          allowedScopes?: string[];
+          firstParty?: boolean;
+          ownerUserId?: string | null;
+          generateSecret?: boolean;
+          clientSecret?: string;
+          actorUserId?: string;
+        };
+
+        const validated = validateOAuthClientRegistration(body);
+        if (!validated.valid) {
+          return json({ ok: false, error: validated.reason }, 400);
+        }
+        const c = validated.client;
+
+        const existing = await env.AUTH_DB.prepare(
+          `SELECT client_id, client_secret_hash, owner_user_id, created_at
+           FROM oauth_clients WHERE client_id = ? LIMIT 1`
+        )
+          .bind(c.clientId)
+          .first<{
+            client_id: string;
+            client_secret_hash: string | null;
+            owner_user_id: string | null;
+            created_at: string;
+          }>();
+
+        if (existing && c.ownerUserId && existing.owner_user_id !== c.ownerUserId) {
+          return json({ ok: false, error: 'FORBIDDEN' }, 403);
+        }
+
+        let nextSecretHash: string | null = null;
+        let issuedPlaintextSecret: string | undefined;
+
+        if (c.clientType === 'confidential') {
+          if (typeof body.clientSecret === 'string' && body.clientSecret.trim().length > 0) {
+            const supplied = body.clientSecret.trim();
+            if (supplied.length < 32) {
+              return json({ ok: false, error: 'WEAK_CLIENT_SECRET' }, 400);
+            }
+            nextSecretHash = await sha256Hex(supplied);
+          } else if (body.generateSecret === true || !existing?.client_secret_hash) {
+            issuedPlaintextSecret = `vzcs_${randomToken(32)}`;
+            nextSecretHash = await sha256Hex(issuedPlaintextSecret);
+          } else {
+            nextSecretHash = existing.client_secret_hash;
+          }
+        }
+
+        const effectiveOwnerId = c.ownerUserId ?? existing?.owner_user_id ?? null;
+
+        if (existing) {
+          await env.AUTH_DB.prepare(
+            `UPDATE oauth_clients
+             SET client_name = ?,
+                 service_domain = ?,
+                 description_id = ?,
+                 description_en = ?,
+                 client_type = ?,
+                 client_secret_hash = ?,
+                 redirect_uris_json = ?,
+                 allowed_scopes_json = ?,
+                 first_party = ?,
+                 owner_user_id = ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE client_id = ?`
+          )
+            .bind(
+              c.clientName,
+              c.serviceDomain,
+              c.descriptionId,
+              c.descriptionEn,
+              c.clientType,
+              nextSecretHash,
+              JSON.stringify(c.redirectUris),
+              JSON.stringify(c.allowedScopes),
+              c.firstParty ? 1 : 0,
+              effectiveOwnerId,
+              c.clientId
+            )
+            .run();
+        } else {
+          await env.AUTH_DB.prepare(
+            `INSERT INTO oauth_clients (
+               client_id, client_name, service_domain, description_id, description_en,
+               client_type, client_secret_hash, redirect_uris_json, allowed_scopes_json,
+               first_party, owner_user_id
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+            .bind(
+              c.clientId,
+              c.clientName,
+              c.serviceDomain,
+              c.descriptionId,
+              c.descriptionEn,
+              c.clientType,
+              nextSecretHash,
+              JSON.stringify(c.redirectUris),
+              JSON.stringify(c.allowedScopes),
+              c.firstParty ? 1 : 0,
+              effectiveOwnerId
+            )
+            .run();
+        }
+
+        await env.AUTH_DB.prepare(
+          `INSERT INTO audit_events (id, user_id, event_type, user_agent)
+           VALUES (?, ?, ?, ?)`
+        )
+          .bind(
+            `aud_${randomToken(12)}`,
+            body.actorUserId ?? effectiveOwnerId,
+            existing ? `oauth_client_updated:${c.clientId}` : `oauth_client_created:${c.clientId}`,
+            request.headers.get('User-Agent')?.slice(0, 160) ?? 'internal-rpc'
+          )
+          .run();
+
+        const saved = await env.AUTH_DB.prepare(
+          `SELECT client_id, client_name, service_domain, description_id, description_en,
+                  client_type, client_secret_hash, redirect_uris_json, allowed_scopes_json,
+                  first_party, owner_user_id, created_at, updated_at
+           FROM oauth_clients WHERE client_id = ? LIMIT 1`
+        )
+          .bind(c.clientId)
+          .first<OAuthClientDbRow>();
+
+        return json(
+          {
+            ok: true,
+            created: !existing,
+            client: saved ? serializeOAuthClientAdminRow(saved) : null,
+            ...(issuedPlaintextSecret ? { clientSecret: issuedPlaintextSecret } : {}),
+          },
+          existing ? 200 : 201,
+          { 'Cache-Control': 'no-store' }
+        );
+      }
+
+      if (path === '/internal/v1/oauth-clients/rotate-secret' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          clientId?: string;
+          clientSecret?: string;
+          upgradeToConfidential?: boolean;
+          ownerUserId?: string;
+          actorUserId?: string;
+        };
+        const cleanId = typeof body.clientId === 'string' ? body.clientId.trim().toLowerCase() : '';
+        if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(cleanId)) {
+          return json({ ok: false, error: 'INVALID_CLIENT_ID' }, 400);
+        }
+
+        const existing = await env.AUTH_DB.prepare(
+          `SELECT client_id, client_type, owner_user_id
+           FROM oauth_clients WHERE client_id = ? LIMIT 1`
+        )
+          .bind(cleanId)
+          .first<{ client_id: string; client_type: string; owner_user_id: string | null }>();
+        if (!existing) return json({ ok: false, error: 'CLIENT_NOT_FOUND' }, 404);
+
+        if (body.ownerUserId && existing.owner_user_id !== body.ownerUserId) {
+          return json({ ok: false, error: 'FORBIDDEN' }, 403);
+        }
+
+        if (existing.client_type !== 'confidential' && body.upgradeToConfidential !== true) {
+          return json({ ok: false, error: 'CLIENT_NOT_CONFIDENTIAL' }, 400);
+        }
+
+        let newSecret: string;
+        if (typeof body.clientSecret === 'string' && body.clientSecret.trim().length > 0) {
+          if (body.clientSecret.trim().length < 32) {
+            return json({ ok: false, error: 'WEAK_CLIENT_SECRET' }, 400);
+          }
+          newSecret = body.clientSecret.trim();
+        } else {
+          newSecret = `vzcs_${randomToken(32)}`;
+        }
+
+        const newHash = await sha256Hex(newSecret);
+        const rotatedAt = new Date().toISOString();
+
+        await env.AUTH_DB.prepare(
+          `UPDATE oauth_clients
+           SET client_type = 'confidential',
+               client_secret_hash = ?,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE client_id = ?`
+        )
+          .bind(newHash, cleanId)
+          .run();
+
+        await env.AUTH_DB.prepare(
+          `INSERT INTO audit_events (id, user_id, event_type, user_agent)
+           VALUES (?, ?, ?, ?)`
+        )
+          .bind(
+            `aud_${randomToken(12)}`,
+            body.actorUserId ?? existing.owner_user_id,
+            `oauth_client_secret_rotated:${cleanId}`,
+            request.headers.get('User-Agent')?.slice(0, 160) ?? 'internal-rpc'
+          )
+          .run();
+
+        return json(
+          {
+            ok: true,
+            clientId: cleanId,
+            clientType: 'confidential',
+            clientSecret: newSecret,
+            rotatedAt,
+          },
+          200,
+          { 'Cache-Control': 'no-store' }
+        );
+      }
+
+      if (path === '/internal/v1/oauth-clients/delete' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          clientId?: string;
+          force?: boolean;
+          ownerUserId?: string;
+          actorUserId?: string;
+        };
+        const cleanId = typeof body.clientId === 'string' ? body.clientId.trim().toLowerCase() : '';
+        if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(cleanId)) {
+          return json({ ok: false, error: 'INVALID_CLIENT_ID' }, 400);
+        }
+
+        if (PROTECTED_CORE_OAUTH_CLIENT_IDS.includes(cleanId) && body.force !== true) {
+          return json({ ok: false, error: 'CORE_CLIENT_PROTECTED' }, 400);
+        }
+
+        const existing = await env.AUTH_DB.prepare(
+          `SELECT client_id, owner_user_id FROM oauth_clients WHERE client_id = ? LIMIT 1`
+        )
+          .bind(cleanId)
+          .first<{ client_id: string; owner_user_id: string | null }>();
+        if (!existing) return json({ ok: false, error: 'CLIENT_NOT_FOUND' }, 404);
+
+        if (body.ownerUserId && existing.owner_user_id !== body.ownerUserId) {
+          return json({ ok: false, error: 'FORBIDDEN' }, 403);
+        }
+
+        await env.AUTH_DB.prepare(`DELETE FROM oauth_clients WHERE client_id = ?`)
+          .bind(cleanId)
+          .run();
+
+        await env.AUTH_DB.prepare(
+          `INSERT INTO audit_events (id, user_id, event_type, user_agent)
+           VALUES (?, ?, ?, ?)`
+        )
+          .bind(
+            `aud_${randomToken(12)}`,
+            body.actorUserId ?? existing.owner_user_id,
+            `oauth_client_deleted:${cleanId}`,
+            request.headers.get('User-Agent')?.slice(0, 160) ?? 'internal-rpc'
+          )
+          .run();
+
+        return json({ ok: true, deleted: true, clientId: cleanId }, 200, {
+          'Cache-Control': 'no-store',
+        });
+      }
+
+      return json({ ok: false, error: 'NOT_FOUND' }, 404);
     }
 
     // ------------------------------------------------------------------------

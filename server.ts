@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import {
+  PROTECTED_CORE_OAUTH_CLIENT_IDS,
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
   VZ_MAIL_DOMAIN,
   base64UrlEncode,
@@ -19,6 +20,7 @@ import {
   normalizeRecoveryPhrase,
   sanitizeUsername,
   validateBirthDate,
+  validateOAuthClientRegistration,
   validateOAuthRedirect,
   validatePhoneNumber,
   validateUsername,
@@ -29,6 +31,7 @@ import {
   type GenderOption,
   type PhoneChannel,
   type TwoFactorMethodType,
+  type VzOAuthClient,
 } from './src/lib/authCore';
 import {
   buildProviderAuthorizeUrl,
@@ -60,6 +63,54 @@ const SESSION_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
     ? process.env.SESSION_SECRET
     : crypto.randomBytes(32).toString('hex');
+
+const INTERNAL_RPC_SECRET = process.env.INTERNAL_RPC_SECRET?.trim() || '';
+
+interface OAuthClientStoreRecord extends VzOAuthClient {
+  clientSecretHash: string | null;
+  ownerUserId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const oauthClientsStore = new Map<string, OAuthClientStoreRecord>();
+for (const seeded of VZ_ECOSYSTEM_OAUTH_CLIENTS) {
+  const nowIso = new Date().toISOString();
+  oauthClientsStore.set(seeded.clientId, {
+    ...seeded,
+    clientSecretHash: null,
+    ownerUserId: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+}
+
+function serializeLocalOAuthClient(row: OAuthClientStoreRecord) {
+  return {
+    clientId: row.clientId,
+    clientName: row.name,
+    serviceDomain: row.domain,
+    descriptionId: row.description.id,
+    descriptionEn: row.description.en,
+    clientType: row.clientType,
+    hasClientSecret: Boolean(row.clientSecretHash),
+    redirectUris: row.redirectUris,
+    allowedScopes: row.allowedScopes,
+    firstParty: row.firstParty,
+    ownerUserId: row.ownerUserId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function verifyInternalRpc(req: Request): boolean {
+  if (!INTERNAL_RPC_SECRET) return false;
+  const header =
+    (req.headers['x-vz-internal-secret'] as string | undefined) ??
+    (req.headers['x-vz-service-secret'] as string | undefined) ??
+    '';
+  return constantTimeEqualString(header, INTERNAL_RPC_SECRET);
+}
 
 interface PasskeyRecord {
   id: string;
@@ -1501,7 +1552,11 @@ async function createServer() {
   app.get('/api/oauth/client', (req, res) => {
     const clientId = String(req.query.client_id ?? '');
     const redirectUri = String(req.query.redirect_uri ?? '');
-    const check = validateOAuthRedirect(clientId, redirectUri, VZ_ECOSYSTEM_OAUTH_CLIENTS);
+    const check = validateOAuthRedirect(
+      clientId,
+      redirectUri,
+      Array.from(oauthClientsStore.values())
+    );
     if (!check.valid || !check.client) {
       return res.status(400).json({ ok: false, error: check.reason });
     }
@@ -1532,7 +1587,11 @@ async function createServer() {
       approve?: boolean;
     };
 
-    const check = validateOAuthRedirect(clientId ?? '', redirectUri ?? '', VZ_ECOSYSTEM_OAUTH_CLIENTS);
+    const check = validateOAuthRedirect(
+      clientId ?? '',
+      redirectUri ?? '',
+      Array.from(oauthClientsStore.values())
+    );
     if (!check.valid) {
       return res.status(400).json({ ok: false, error: check.reason });
     }
@@ -1561,12 +1620,21 @@ async function createServer() {
   });
 
   app.post('/oauth/token', async (req, res) => {
-    const { grant_type, code, client_id, redirect_uri, code_verifier } = req.body as Record<
+    const { grant_type, code, client_id, client_secret, redirect_uri, code_verifier } = req.body as Record<
       string,
       string
     >;
     if (grant_type !== 'authorization_code' || !code || !client_id || !redirect_uri) {
       return res.status(400).json({ error: 'invalid_request' });
+    }
+    const clientRecord = oauthClientsStore.get(client_id);
+    if (!clientRecord) {
+      return res.status(401).json({ error: 'invalid_client' });
+    }
+    if (clientRecord.clientType === 'confidential' && clientRecord.clientSecretHash) {
+      if (!client_secret || !constantTimeEqualString(sha256(client_secret), clientRecord.clientSecretHash)) {
+        return res.status(401).json({ error: 'invalid_client' });
+      }
     }
     const stored = oauthCodes.get(code);
     oauthCodes.delete(code);
@@ -1654,6 +1722,193 @@ async function createServer() {
       birthdate: user.birthDate,
       gender: user.gender,
     });
+  });
+
+  // ==========================================================================
+  // Internal OIDC Client Registry RPCs (mirrors Cloudflare Worker Service Binding)
+  // ==========================================================================
+  app.get('/internal/v1/oauth-clients', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const firstPartyParam = String(req.query.firstParty ?? '');
+    const ownerUserIdParam = String(req.query.ownerUserId ?? '').trim();
+    const searchParam = String(req.query.search ?? '').trim().toLowerCase();
+
+    const list = Array.from(oauthClientsStore.values())
+      .filter((row) => {
+        if (firstPartyParam === '1' || firstPartyParam === 'true') {
+          if (!row.firstParty) return false;
+        } else if (firstPartyParam === '0' || firstPartyParam === 'false') {
+          if (row.firstParty) return false;
+        }
+        if (ownerUserIdParam && row.ownerUserId !== ownerUserIdParam) return false;
+        if (
+          searchParam &&
+          !row.clientId.toLowerCase().includes(searchParam) &&
+          !row.name.toLowerCase().includes(searchParam) &&
+          !row.domain.toLowerCase().includes(searchParam)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .map(serializeLocalOAuthClient);
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ ok: true, clients: list });
+  });
+
+  app.get('/internal/v1/oauth-clients/:clientId', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const cleanId = String(req.params.clientId ?? '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(cleanId)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CLIENT_ID' });
+    }
+    const row = oauthClientsStore.get(cleanId);
+    if (!row) return res.status(404).json({ ok: false, error: 'CLIENT_NOT_FOUND' });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ ok: true, client: serializeLocalOAuthClient(row) });
+  });
+
+  app.post('/internal/v1/oauth-clients/upsert', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const body = req.body as {
+      clientId?: string;
+      clientName?: string;
+      serviceDomain?: string;
+      descriptionId?: string;
+      descriptionEn?: string;
+      clientType?: 'public' | 'confidential';
+      redirectUris?: string[];
+      allowedScopes?: string[];
+      firstParty?: boolean;
+      ownerUserId?: string | null;
+      generateSecret?: boolean;
+      clientSecret?: string;
+    };
+
+    const validated = validateOAuthClientRegistration(body);
+    if (!validated.valid) {
+      return res.status(400).json({ ok: false, error: validated.reason });
+    }
+    const c = validated.client;
+    const existing = oauthClientsStore.get(c.clientId);
+
+    if (existing && c.ownerUserId && existing.ownerUserId !== c.ownerUserId) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+
+    let nextSecretHash: string | null = null;
+    let issuedPlaintextSecret: string | undefined;
+
+    if (c.clientType === 'confidential') {
+      if (typeof body.clientSecret === 'string' && body.clientSecret.trim().length > 0) {
+        const supplied = body.clientSecret.trim();
+        if (supplied.length < 32) {
+          return res.status(400).json({ ok: false, error: 'WEAK_CLIENT_SECRET' });
+        }
+        nextSecretHash = sha256(supplied);
+      } else if (body.generateSecret === true || !existing?.clientSecretHash) {
+        issuedPlaintextSecret = `vzcs_${base64UrlEncode(crypto.randomBytes(32))}`;
+        nextSecretHash = sha256(issuedPlaintextSecret);
+      } else {
+        nextSecretHash = existing.clientSecretHash;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: OAuthClientStoreRecord = {
+      clientId: c.clientId,
+      name: c.clientName,
+      domain: c.serviceDomain,
+      description: { id: c.descriptionId, en: c.descriptionEn },
+      clientType: c.clientType,
+      clientSecretHash: nextSecretHash,
+      redirectUris: c.redirectUris,
+      allowedScopes: c.allowedScopes,
+      firstParty: c.firstParty,
+      ownerUserId: c.ownerUserId ?? existing?.ownerUserId ?? null,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    oauthClientsStore.set(c.clientId, record);
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(existing ? 200 : 201).json({
+      ok: true,
+      created: !existing,
+      client: serializeLocalOAuthClient(record),
+      ...(issuedPlaintextSecret ? { clientSecret: issuedPlaintextSecret } : {}),
+    });
+  });
+
+  app.post('/internal/v1/oauth-clients/rotate-secret', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const body = req.body as {
+      clientId?: string;
+      clientSecret?: string;
+      upgradeToConfidential?: boolean;
+      ownerUserId?: string;
+    };
+    const cleanId = typeof body.clientId === 'string' ? body.clientId.trim().toLowerCase() : '';
+    if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(cleanId)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CLIENT_ID' });
+    }
+    const existing = oauthClientsStore.get(cleanId);
+    if (!existing) return res.status(404).json({ ok: false, error: 'CLIENT_NOT_FOUND' });
+    if (body.ownerUserId && existing.ownerUserId !== body.ownerUserId) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    if (existing.clientType !== 'confidential' && body.upgradeToConfidential !== true) {
+      return res.status(400).json({ ok: false, error: 'CLIENT_NOT_CONFIDENTIAL' });
+    }
+
+    let newSecret: string;
+    if (typeof body.clientSecret === 'string' && body.clientSecret.trim().length > 0) {
+      if (body.clientSecret.trim().length < 32) {
+        return res.status(400).json({ ok: false, error: 'WEAK_CLIENT_SECRET' });
+      }
+      newSecret = body.clientSecret.trim();
+    } else {
+      newSecret = `vzcs_${base64UrlEncode(crypto.randomBytes(32))}`;
+    }
+
+    const rotatedAt = new Date().toISOString();
+    existing.clientType = 'confidential';
+    existing.clientSecretHash = sha256(newSecret);
+    existing.updatedAt = rotatedAt;
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      ok: true,
+      clientId: cleanId,
+      clientType: 'confidential',
+      clientSecret: newSecret,
+      rotatedAt,
+    });
+  });
+
+  app.post('/internal/v1/oauth-clients/delete', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const body = req.body as {
+      clientId?: string;
+      force?: boolean;
+      ownerUserId?: string;
+    };
+    const cleanId = typeof body.clientId === 'string' ? body.clientId.trim().toLowerCase() : '';
+    if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(cleanId)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CLIENT_ID' });
+    }
+    if (PROTECTED_CORE_OAUTH_CLIENT_IDS.includes(cleanId) && body.force !== true) {
+      return res.status(400).json({ ok: false, error: 'CORE_CLIENT_PROTECTED' });
+    }
+    const existing = oauthClientsStore.get(cleanId);
+    if (!existing) return res.status(404).json({ ok: false, error: 'CLIENT_NOT_FOUND' });
+    if (body.ownerUserId && existing.ownerUserId !== body.ownerUserId) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    oauthClientsStore.delete(cleanId);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ ok: true, deleted: true, clientId: cleanId });
   });
 
   // ==========================================================================

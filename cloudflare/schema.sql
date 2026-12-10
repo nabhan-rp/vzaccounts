@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS social_identities (
 
 CREATE INDEX IF NOT EXISTS idx_social_user ON social_identities (user_id);
 
--- Registered OIDC / OAuth 2.1 Clients across the 37+ VZ.GAY Ecosystem Services
+-- Registered OIDC / OAuth 2.1 Clients across the 64+ VZ.GAY Ecosystem Services & dev.vz.gay Apps
 CREATE TABLE IF NOT EXISTS oauth_clients (
   client_id TEXT PRIMARY KEY,
   client_name TEXT NOT NULL,
@@ -110,8 +110,12 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   redirect_uris_json TEXT NOT NULL DEFAULT '[]',
   allowed_scopes_json TEXT NOT NULL DEFAULT '["openid","profile","email"]',
   first_party INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  owner_user_id TEXT DEFAULT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_owner ON oauth_clients (owner_user_id, created_at DESC);
 
 -- User OAuth Consent Grants
 CREATE TABLE IF NOT EXISTS oauth_consents (
@@ -144,6 +148,8 @@ INSERT OR IGNORE INTO oauth_clients (
   ('vzmyaccount', 'Kelola Akun VZ', 'myaccount.vz.gay', 'Dasbor pengaturan profil, keamanan, dan privasi akun Anda', 'Dashboard for managing your profile, security, and privacy', 'public', '["https://myaccount.vz.gay/auth/callback"]', '["openid","profile","email","vz.security"]', 1),
   ('vzprofile', 'VZ Profile', 'profile.vz.gay', 'Halaman profil publik akun VZ Anda', 'Your public VZ profile page', 'confidential', '["https://profile.vz.gay/api/auth/callback/vz"]', '["openid","profile"]', 1),
   ('vzmail', 'VZ Mail', 'mail.vz.gay', 'Layanan email @imy.li dan tautan pendek VZ', '@imy.li email and VZ shortlink service', 'public', '["https://mail.vz.gay/auth/callback","https://links.vz.gay/auth/callback"]', '["openid","profile","email","vz.mail"]', 1),
+  ('vzdev', 'VZ Developer Console', 'dev.vz.gay', 'Konsol pengembang aplikasi OIDC dan API ekosistem VZ', 'Developer console for VZ OIDC apps and APIs', 'public', '["https://dev.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
+  ('vzplatform', 'VZ Platform', 'platform.vz.gay', 'Portal platform, katalog layanan, dan integrasi ekosistem VZ', 'Platform portal, service catalog, and VZ ecosystem integrations', 'public', '["https://platform.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
   ('vzforum', 'VZ Forum', 'forum.vz.gay', 'Forum diskusi komunitas dan bantuan resmi VZ', 'Official VZ community and support forum', 'confidential', '["https://forum.vz.gay/auth/oidc"]', '["openid","profile","email"]', 1),
   ('vzmenfess', 'VZ Menfess', 'menfess.vz.gay', 'Pesan anonim dan kotak tanya-jawab VZ', 'Anonymous messaging and Q&A inbox', 'public', '["https://menfess.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
   ('vzrtc', 'VZ RTC (Talk, Room & Cast)', 'rtc.vz.gay', 'Panggilan suara, konferensi video, dan siaran podcast', 'Voice calls, video rooms, and live podcasts', 'public', '["https://rtc.vz.gay/auth/callback","https://talk.vz.gay/auth/callback","https://room.vz.gay/auth/callback","https://cast.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),

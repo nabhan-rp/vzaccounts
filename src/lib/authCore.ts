@@ -545,6 +545,32 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
     firstParty: true,
   },
   {
+    clientId: 'vzdev',
+    name: 'VZ Developer Console',
+    domain: 'dev.vz.gay',
+    description: {
+      id: 'Konsol pengembang aplikasi OIDC dan API ekosistem VZ',
+      en: 'Developer console for VZ OIDC apps and APIs',
+    },
+    clientType: 'public',
+    redirectUris: ['https://dev.vz.gay/auth/callback'],
+    allowedScopes: ['openid', 'profile', 'email'],
+    firstParty: true,
+  },
+  {
+    clientId: 'vzplatform',
+    name: 'VZ Platform',
+    domain: 'platform.vz.gay',
+    description: {
+      id: 'Portal platform, katalog layanan, dan integrasi ekosistem VZ',
+      en: 'Platform portal, service catalog, and VZ ecosystem integrations',
+    },
+    clientType: 'public',
+    redirectUris: ['https://platform.vz.gay/auth/callback'],
+    allowedScopes: ['openid', 'profile', 'email'],
+    firstParty: true,
+  },
+  {
     clientId: 'vzforum',
     name: 'VZ Forum',
     domain: 'forum.vz.gay',
@@ -768,5 +794,180 @@ export function evaluateOneTimeUsernameClaim(
     normalized: check.normalized,
     vzMail: check.vzMail,
     retireOldUsername: check.normalized !== current ? current : null,
+  };
+}
+
+// ============================================================================
+// OIDC Client Registry Validation (for dev.vz.gay & platform.vz.gay RPCs)
+// ============================================================================
+export const ALLOWED_OIDC_SCOPES = [
+  'openid',
+  'profile',
+  'email',
+  'vz.mail',
+  'vz.security',
+  'vz.profile',
+  'offline_access',
+] as const;
+
+export const PROTECTED_CORE_OAUTH_CLIENT_IDS: readonly string[] = [
+  'vzportal',
+  'vzmyaccount',
+  'vzdev',
+  'vzplatform',
+];
+
+export interface OAuthClientRegistrationInput {
+  clientId?: unknown;
+  clientName?: unknown;
+  serviceDomain?: unknown;
+  descriptionId?: unknown;
+  descriptionEn?: unknown;
+  clientType?: unknown;
+  redirectUris?: unknown;
+  allowedScopes?: unknown;
+  firstParty?: unknown;
+  ownerUserId?: unknown;
+}
+
+export interface ValidatedOAuthClientRegistration {
+  clientId: string;
+  clientName: string;
+  serviceDomain: string;
+  descriptionId: string;
+  descriptionEn: string;
+  clientType: 'public' | 'confidential';
+  redirectUris: string[];
+  allowedScopes: string[];
+  firstParty: boolean;
+  ownerUserId: string | null;
+}
+
+export function validateOAuthClientRegistration(
+  input: OAuthClientRegistrationInput
+):
+  | { valid: true; client: ValidatedOAuthClientRegistration }
+  | { valid: false; reason: string } {
+  const clientId = typeof input.clientId === 'string' ? input.clientId.trim().toLowerCase() : '';
+  if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(clientId)) {
+    return { valid: false, reason: 'INVALID_CLIENT_ID' };
+  }
+
+  const clientName = typeof input.clientName === 'string' ? input.clientName.trim() : '';
+  if (clientName.length < 2 || clientName.length > 100) {
+    return { valid: false, reason: 'INVALID_CLIENT_NAME' };
+  }
+
+  const serviceDomainRaw =
+    typeof input.serviceDomain === 'string'
+      ? input.serviceDomain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+      : '';
+  const isValidHost =
+    serviceDomainRaw === 'localhost' ||
+    (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+      serviceDomainRaw
+    ) &&
+      serviceDomainRaw.length <= 253);
+  if (!isValidHost) {
+    return { valid: false, reason: 'INVALID_SERVICE_DOMAIN' };
+  }
+
+  const clientTypeRaw = typeof input.clientType === 'string' ? input.clientType.trim() : 'public';
+  if (clientTypeRaw !== 'public' && clientTypeRaw !== 'confidential') {
+    return { valid: false, reason: 'INVALID_CLIENT_TYPE' };
+  }
+  const clientType: 'public' | 'confidential' = clientTypeRaw;
+
+  if (!Array.isArray(input.redirectUris) || input.redirectUris.length === 0) {
+    return { valid: false, reason: 'REDIRECT_URIS_REQUIRED' };
+  }
+  if (input.redirectUris.length > 20) {
+    return { valid: false, reason: 'TOO_MANY_REDIRECT_URIS' };
+  }
+
+  const redirectUris: string[] = [];
+  for (const rawUri of input.redirectUris) {
+    if (typeof rawUri !== 'string') {
+      return { valid: false, reason: 'INVALID_REDIRECT_URI' };
+    }
+    const trimmed = rawUri.trim();
+    if (!trimmed || trimmed.length > 512 || trimmed.includes('*')) {
+      return { valid: false, reason: 'INVALID_REDIRECT_URI' };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { valid: false, reason: 'INVALID_REDIRECT_URI' };
+    }
+    if (parsed.hash) {
+      return { valid: false, reason: 'REDIRECT_URI_FRAGMENT_NOT_ALLOWED' };
+    }
+    const isLocalLoopback =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol !== 'https:' && !isLocalLoopback) {
+      return { valid: false, reason: 'INSECURE_REDIRECT_URI' };
+    }
+    if (!redirectUris.includes(trimmed)) {
+      redirectUris.push(trimmed);
+    }
+  }
+
+  const rawScopes =
+    input.allowedScopes === undefined
+      ? ['openid', 'profile', 'email']
+      : Array.isArray(input.allowedScopes)
+        ? input.allowedScopes
+        : null;
+  if (!rawScopes || rawScopes.length === 0) {
+    return { valid: false, reason: 'INVALID_SCOPES' };
+  }
+
+  const allowedScopeSet = new Set<string>(ALLOWED_OIDC_SCOPES);
+  const normalizedScopes: string[] = [];
+  for (const s of rawScopes) {
+    if (typeof s !== 'string') return { valid: false, reason: 'INVALID_SCOPES' };
+    const clean = s.trim();
+    if (!allowedScopeSet.has(clean)) {
+      return { valid: false, reason: 'UNSUPPORTED_SCOPE' };
+    }
+    if (!normalizedScopes.includes(clean)) {
+      normalizedScopes.push(clean);
+    }
+  }
+  if (!normalizedScopes.includes('openid')) {
+    normalizedScopes.unshift('openid');
+  }
+
+  const descriptionId =
+    typeof input.descriptionId === 'string' && input.descriptionId.trim()
+      ? input.descriptionId.trim().slice(0, 240)
+      : `Layanan ${clientName}`;
+  const descriptionEn =
+    typeof input.descriptionEn === 'string' && input.descriptionEn.trim()
+      ? input.descriptionEn.trim().slice(0, 240)
+      : `${clientName} service`;
+
+  const firstParty = typeof input.firstParty === 'boolean' ? input.firstParty : false;
+  const ownerUserId =
+    typeof input.ownerUserId === 'string' && input.ownerUserId.trim()
+      ? input.ownerUserId.trim().slice(0, 80)
+      : null;
+
+  return {
+    valid: true,
+    client: {
+      clientId,
+      clientName,
+      serviceDomain: serviceDomainRaw,
+      descriptionId,
+      descriptionEn,
+      clientType,
+      redirectUris,
+      allowedScopes: normalizedScopes,
+      firstParty,
+      ownerUserId,
+    },
   };
 }

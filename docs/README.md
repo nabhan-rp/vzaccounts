@@ -5,9 +5,10 @@
 ## Daftar Panduan
 
 1. **[Panduan Setup OAuth & Social Login (`./oauth-setup.md`)](./oauth-setup.md)**
-   - Utama: **Google**, **Apple**, **Microsoft**, **Facebook**
+   - Utama: **Google**, **Apple**, **Microsoft**, **Facebook** *(termasuk auto-fill tanggal lahir `user_birthday`, gender `user_gender`, & kota asal `user_hometown`)*
    - Tambahan (Plug & Play): **X / Twitter**, **GitHub**, **TikTok**, **Amazon**, **Yahoo**, **LinkedIn**, **LINE**, **VK / VKontakte**, **Yandex**
    - Akun VZ Lama — **Auth0 React SPA SDK** (`legacy.accounts.vz.gay`)
+   - **Kanal OTP Telepon 2FA Gratis** (**Telegram BotFather**, **Meta WhatsApp Cloud API**, & **SMS Gateway**) — lihat [Bagian 17 di `./oauth-setup.md`](./oauth-setup.md#17-panduan-setup-kanal-otp-telepon-2fa-gratis--free-tier)
    - Ringkasan `wrangler secret put` & Cloudflare Email Sending (`security@noreply.vz.gay`)
 
 ## Ringkasan Deploy Cloudflare Workers

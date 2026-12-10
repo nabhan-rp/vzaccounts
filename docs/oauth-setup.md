@@ -52,12 +52,29 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 
 ## 2. Facebook Login (Meta for Developers)
 
-1. Buka **[Meta for Developers](https://developers.facebook.com/apps/)** → **Create App** → use case **Authenticate and request data from users with Facebook Login**.
-2. Aktifkan permission **`email`** dan **`public_profile`**.
-3. Buka **Facebook Login → Settings** → **Valid OAuth Redirect URIs:**
+1. Buka **[Meta for Developers](https://developers.facebook.com/apps/)** → **Create App** → use case **Authenticate and request data from users with Facebook Login** (*Sesuaikan kasus penggunaan → Login Facebook*).
+2. Aktifkan permission dasar wajib:
+   - **`email`** (membaca alamat email utama)
+   - **`public_profile`** (otomatis aktif: membaca ID, nama depan, nama belakang)
+3. **Opsional — Auto-Fill Tanggal Lahir, Gender & Kota Asal (`user_birthday`, `user_gender`, `user_hometown`, `user_location`):**
+   - Worker `vzaccounts` sudah otomatis meminta field `id,name,first_name,last_name,email,birthday,gender,hometown,location` ke Meta Graph API v21.0 dan langsung meng-auto-fill kolom **`birth_date`** (`YYYY-MM-DD`), **`gender`** (`male`/`female`), serta **`birth_place`** di database `users` jika data tersebut dikembalikan oleh Facebook.
+   - Di halaman **Izin dan fitur** Meta Dashboard Anda, klik **Tambahkan** pada:
+     - **`user_birthday`** (tanggal lahir lengkap `MM/DD/YYYY` → otomatis dikonversi ke `YYYY-MM-DD`)
+     - **`user_gender`** (jenis kelamin → otomatis mengisi `male` / `female`)
+     - **`user_hometown`** atau **`user_location`** (kota asal → otomatis mengisi tempat lahir/domisili)
+   - *Catatan Kebijakan Meta App Review:*
+     - Permission **`email`** dan **`public_profile`** langsung berstatus *Siap untuk pengujian / Standard Access* dan bisa dipakai publik saat aplikasi **Live** tanpa perlu App Review video.
+     - Permission tambahan (**`user_birthday`**, **`user_gender`**, **`user_hometown`**) langsung berfungsi untuk akun **Admin / Developer / Tester** aplikasi Anda, namun untuk pengguna publik umum Meta mewajibkan pengajuan **App Review** (*Verifikasi Bisnis & Peninjauan Aplikasi*).
+     - Supaya login publik tidak pernah gagal sebelum App Review disetujui, scope default di Worker disetel aman ke `email,public_profile`. Jika Anda ingin langsung meminta izin tanggal lahir/gender/kota asal pada layar persetujuan Facebook, cukup tambahkan variabel `FACEBOOK_SCOPES`:
+       ```bash
+       npx wrangler secret put FACEBOOK_SCOPES
+       # Isi dengan: email,public_profile,user_birthday,user_gender,user_hometown
+       ```
+     - *(Jangan centang `user_friends`, `user_likes`, `user_photos`, `user_posts`, atau `user_videos` karena tidak dibutuhkan untuk autentikasi dan justru memperlambat/mempersulit App Review Meta).*
+4. Buka **Facebook Login → Settings** → **Valid OAuth Redirect URIs:**
    - `https://accounts.vz.gay/api/auth/social/facebook/callback`
-4. Isi **App Domains** (`accounts.vz.gay`), **Privacy Policy** (`https://vz.gay/legal/privacy`), dan aktifkan **App Mode: Live**.
-5. Simpan secret:
+5. Isi **App Domains** (`accounts.vz.gay`), **Privacy Policy** (`https://vz.gay/legal/privacy`), dan aktifkan **App Mode: Live**.
+6. Simpan secret:
 ```bash
 npx wrangler secret put FACEBOOK_CLIENT_ID
 npx wrangler secret put FACEBOOK_CLIENT_SECRET
@@ -298,7 +315,64 @@ PRAGMA foreign_keys = ON;
 
 ---
 
-## 17. Ringkasan Semua Perintah `wrangler secret put`
+## 17. Panduan Setup Kanal OTP Telepon 2FA (Gratis / Free-Tier)
+
+Ketiga kanal pengiriman OTP telepon di bawah ini bersifat **opsional** — Anda bebas mengaktifkan salah satu saja (misalnya Telegram saja yang 100% gratis tanpa kuota, atau ditambah WhatsApp Cloud API).
+
+### 17.1. Telegram Bot API (`TELEGRAM_BOT_TOKEN`) — 100% Gratis Tanpa Batas
+
+1. Buka aplikasi **Telegram** atau web **[https://t.me/BotFather](https://t.me/BotFather)** (akun resmi `@BotFather` bercentang biru).
+2. Kirim perintah **`/newbot`**.
+3. Masukkan nama tampilan bot, misalnya: `VZ Accounts Security`.
+4. Masukkan username bot (wajib diakhiri `bot`), misalnya: `vzaccounts_otp_bot`.
+5. `@BotFather` akan memberikan **HTTP API Token** (format: `1234567890:AAH...`).
+6. Simpan token tersebut ke Worker:
+   ```bash
+   npx wrangler secret put TELEGRAM_BOT_TOKEN
+   ```
+   *(Pengguna yang memilih kanal Telegram di pengaturan 2FA cukup memulai chat `/start` ke bot tersebut dan memasukkan Chat ID / nomor yang terhubung).*
+
+### 17.2. WhatsApp Cloud API (`WHATSAPP_CLOUD_TOKEN` & `WHATSAPP_PHONE_NUMBER_ID`) — Meta Free Tier
+
+Menggunakan platform **Meta for Developers** yang sama dengan Facebook Login Anda:
+
+1. Buka **[Meta for Developers — My Apps](https://developers.facebook.com/apps/)**.
+2. Buat aplikasi tipe **Business** (atau buka aplikasi bisnis Anda) → tambahkan produk **WhatsApp** → buka menu **WhatsApp → API Setup (Pengaturan API)**.
+3. Di halaman **API Setup**, Anda akan langsung melihat:
+   - **Phone number ID (ID Nomor Telepon)** — deretan angka 15 digit (mis. `109876543210123`). Inilah nilai untuk **`WHATSAPP_PHONE_NUMBER_ID`**.
+   - **Temporary access token** (berlaku 24 jam untuk tes awal).
+4. Untuk **Token Permanen (`WHATSAPP_CLOUD_TOKEN`)** agar tidak kedaluwarsa setiap 24 jam:
+   - Buka **[Meta Business Suite / Business Settings](https://business.facebook.com/settings/system-users)** → **Users → System Users**.
+   - Klik **Add** → buat System User dengan peran **Admin**.
+   - Klik **Add Assets** → pilih **Apps** → pilih aplikasi WhatsApp Anda → aktifkan **Full Control**.
+   - Klik **Generate New Token** → pilih aplikasi Anda → pilih masa berlaku **Never (Tidak pernah kedaluwarsa)** → centang izin **`whatsapp_business_messaging`** dan **`whatsapp_business_management`** → salin tokennya.
+5. Simpan kedua nilai tersebut ke Worker:
+   ```bash
+   npx wrangler secret put WHATSAPP_CLOUD_TOKEN
+   npx wrangler secret put WHATSAPP_PHONE_NUMBER_ID
+   ```
+
+### 17.3. SMS Gateway (`SMS_GATEWAY_URL` & `SMS_GATEWAY_API_KEY`) — Webhook JSON Generik
+
+Worker mengirim request `POST` berformat JSON (`{ "phone": "+628...", "message": "Kode verifikasi...", "key": "<SMS_GATEWAY_API_KEY>" }`) dengan header `Authorization: Bearer <SMS_GATEWAY_API_KEY>`. Anda bisa memakai salah satu layanan berikut:
+
+- **Opsi A — Textbelt (Tanpa daftar / Free test key atau Self-Host Open Source):**
+  - Web: **[https://textbelt.com/](https://textbelt.com/)** (atau repo self-host gratis di `https://github.com/typpo/textbelt`)
+  - `SMS_GATEWAY_URL`: `https://textbelt.com/text`
+  - `SMS_GATEWAY_API_KEY`: `textbelt` (kuota tes gratis) atau API key dari dashboard Textbelt.
+- **Opsi B — Gateway Lokal Indonesia (Fonnte / Zenziva / Wablas / Nusasms) atau Custom Cloudflare Worker Relay:**
+  - **Fonnte:** **[https://fonnte.com/](https://fonnte.com/)**
+  - **Zenziva:** **[https://zenziva.id/](https://zenziva.id/)**
+  - **Brevo Transactional SMS:** **[https://app.brevo.com/](https://app.brevo.com/)**
+  - Masukkan endpoint HTTP POST JSON pilihan Anda ke `SMS_GATEWAY_URL` dan token autentikasinya ke `SMS_GATEWAY_API_KEY`:
+    ```bash
+    npx wrangler secret put SMS_GATEWAY_URL
+    npx wrangler secret put SMS_GATEWAY_API_KEY
+    ```
+
+---
+
+## 18. Ringkasan Semua Perintah `wrangler secret put`
 
 ```bash
 # Inti keamanan & OIDC
@@ -312,6 +386,8 @@ npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put FACEBOOK_CLIENT_ID
 npx wrangler secret put FACEBOOK_CLIENT_SECRET
+# Opsional jika ingin meminta user_birthday, user_gender, user_hometown di Facebook Login:
+npx wrangler secret put FACEBOOK_SCOPES
 npx wrangler secret put X_CLIENT_ID
 npx wrangler secret put X_CLIENT_SECRET
 npx wrangler secret put GITHUB_CLIENT_ID

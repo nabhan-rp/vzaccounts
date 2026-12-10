@@ -28,6 +28,8 @@ import {
   getSocialConfigStatus,
   isAnySocialProvider,
   isOAuthSocialProvider,
+  parseSocialBirthdayToIso,
+  parseSocialGender,
   type SocialEnvSource,
 } from './socialOAuth';
 
@@ -401,6 +403,35 @@ test('plug-and-play social OAuth engine detects config and builds authorize URLs
       assert.equal(parsed.searchParams.get('code_challenge'), 'pkce_challenge_123');
     }
   }
+
+  // Verify Facebook custom scopes (e.g. user_birthday,user_gender,user_hometown) and demographic parsers
+  const fbWithBirthdayUrl = buildProviderAuthorizeUrl(
+    'facebook',
+    {
+      ...fullEnv,
+      FACEBOOK_SCOPES: 'email,public_profile,user_birthday,user_gender,user_hometown',
+    },
+    {
+      state: 'st_fb',
+      codeChallenge: 'cc_fb',
+      redirectUri: 'https://accounts.vz.gay/api/auth/social/facebook/callback',
+      deviceId: 'dev_fb',
+    }
+  );
+  assert.ok(fbWithBirthdayUrl);
+  assert.equal(
+    new URL(fbWithBirthdayUrl!).searchParams.get('scope'),
+    'email,public_profile,user_birthday,user_gender,user_hometown'
+  );
+
+  assert.equal(parseSocialBirthdayToIso('08/15/2000'), '2000-08-15');
+  assert.equal(parseSocialBirthdayToIso('1999-05-09'), '1999-05-09');
+  assert.equal(parseSocialBirthdayToIso('2001'), '2001-01-01');
+  assert.equal(parseSocialBirthdayToIso('08/15'), undefined); // missing year
+  assert.equal(parseSocialBirthdayToIso('01/01/2023'), undefined); // underage (<13)
+  assert.equal(parseSocialGender('male'), 'male');
+  assert.equal(parseSocialGender('Female'), 'female');
+  assert.equal(parseSocialGender('other'), undefined);
 });
 
 test('OIDC client registration validator enforces strict ID, HTTPS redirect URI, and scope rules', () => {

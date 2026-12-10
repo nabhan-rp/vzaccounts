@@ -529,6 +529,9 @@ async function createServer() {
     email: string;
     fullName?: string;
     preferredHandle?: string;
+    birthDate?: string;
+    gender?: 'female' | 'male' | 'prefer_not_to_say';
+    birthPlace?: string;
   }): UserRecord {
     const normalizedEmail = params.email.trim().toLowerCase();
     let user = Array.from(usersById.values()).find((u) => u.primaryEmail === normalizedEmail);
@@ -561,9 +564,9 @@ async function createServer() {
         firstName,
         middleName: '',
         lastName,
-        birthPlace: '',
-        birthDate: '2000-01-01',
-        gender: 'prefer_not_to_say',
+        birthPlace: params.birthPlace?.trim().slice(0, 80) || '',
+        birthDate: params.birthDate || '2000-01-01',
+        gender: params.gender || 'prefer_not_to_say',
         customGender: '',
         accountType: 'personal',
         passwordHash: null,
@@ -584,12 +587,23 @@ async function createServer() {
         createdAt: new Date().toISOString(),
       };
       usersById.set(user.id, user);
-    } else if (!user.socialProviders.some((s) => s.provider === params.provider)) {
-      user.socialProviders.push({
-        provider: params.provider,
-        email: normalizedEmail,
-        linkedAt: new Date().toISOString(),
-      });
+    } else {
+      if (user.birthDate === '2000-01-01' && params.birthDate) {
+        user.birthDate = params.birthDate;
+      }
+      if (user.gender === 'prefer_not_to_say' && params.gender) {
+        user.gender = params.gender;
+      }
+      if (!user.birthPlace && params.birthPlace) {
+        user.birthPlace = params.birthPlace.trim().slice(0, 80);
+      }
+      if (!user.socialProviders.some((s) => s.provider === params.provider)) {
+        user.socialProviders.push({
+          provider: params.provider,
+          email: normalizedEmail,
+          linkedAt: new Date().toISOString(),
+        });
+      }
     }
     return user;
   }
@@ -728,6 +742,9 @@ async function createServer() {
         email: exchange.profile.email,
         fullName,
         preferredHandle: exchange.profile.preferredHandle,
+        birthDate: exchange.profile.birthDate,
+        gender: exchange.profile.gender,
+        birthPlace: exchange.profile.birthPlace,
       });
       issueSession(res, user, [`social_${provider}`]);
       return sendOAuthPopupCallbackHtml(res, provider);

@@ -35,6 +35,7 @@ export interface SocialEnvSource {
   GOOGLE_CLIENT_SECRET?: string;
   FACEBOOK_CLIENT_ID?: string;
   FACEBOOK_CLIENT_SECRET?: string;
+  FACEBOOK_SCOPES?: string;
   X_CLIENT_ID?: string;
   X_CLIENT_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
@@ -72,6 +73,85 @@ export interface NormalizedSocialProfile {
   firstName: string;
   lastName: string;
   preferredHandle: string;
+  birthDate?: string;
+  gender?: 'female' | 'male' | 'prefer_not_to_say';
+  birthPlace?: string;
+}
+
+/**
+ * Parses Facebook (`MM/DD/YYYY`, `YYYY-MM-DD`, or `MM/DD`) or OIDC `birthdate`
+ * strings into a validated ISO `YYYY-MM-DD` date string (must be >= 13 years old).
+ */
+export function parseSocialBirthdayToIso(rawBirthday: unknown): string | undefined {
+  if (typeof rawBirthday !== 'string') return undefined;
+  const trimmed = rawBirthday.trim();
+  if (!trimmed) return undefined;
+
+  let year = 0;
+  let month = 0;
+  let day = 0;
+
+  // Format 1: MM/DD/YYYY (Facebook Graph API `user_birthday` standard format)
+  const mdy = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (mdy) {
+    month = Number(mdy[1]);
+    day = Number(mdy[2]);
+    year = Number(mdy[3]);
+  } else {
+    // Format 2: YYYY-MM-DD (OIDC standard `birthdate`)
+    const ymd = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (ymd) {
+      year = Number(ymd[1]);
+      month = Number(ymd[2]);
+      day = Number(ymd[3]);
+    } else {
+      // Format 3: YYYY only (4 digits) -> fallback to Jan 1 of that year
+      const yOnly = trimmed.match(/^(\d{4})$/);
+      if (yOnly) {
+        year = Number(yOnly[1]);
+        month = 1;
+        day = 1;
+      } else {
+        return undefined;
+      }
+    }
+  }
+
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return undefined;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  const now = new Date();
+  let age = now.getUTCFullYear() - year;
+  const mDiff = now.getUTCMonth() - (month - 1);
+  if (mDiff < 0 || (mDiff === 0 && now.getUTCDate() < day)) {
+    age -= 1;
+  }
+  if (age < 13 || age > 125) {
+    return undefined;
+  }
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+export function parseSocialGender(
+  rawGender: unknown
+): 'female' | 'male' | 'prefer_not_to_say' | undefined {
+  if (typeof rawGender !== 'string') return undefined;
+  const normalized = rawGender.trim().toLowerCase();
+  if (normalized === 'female' || normalized === 'perempuan' || normalized === 'wanita') {
+    return 'female';
+  }
+  if (normalized === 'male' || normalized === 'laki-laki' || normalized === 'pria') {
+    return 'male';
+  }
+  return undefined;
 }
 
 export function isOAuthSocialProvider(val: string): val is OAuthSocialProvider {
@@ -224,14 +304,19 @@ export function buildProviderAuthorizeUrl(
       authUrl.searchParams.set('prompt', 'select_account');
       return authUrl.toString();
 
-    case 'facebook':
+    case 'facebook': {
       authUrl = new URL('https://www.facebook.com/v21.0/dialog/oauth');
       authUrl.searchParams.set('client_id', creds.clientId);
       authUrl.searchParams.set('redirect_uri', params.redirectUri);
       authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('scope', 'email,public_profile');
+      const fbScopes =
+        env.FACEBOOK_SCOPES && env.FACEBOOK_SCOPES.trim()
+          ? env.FACEBOOK_SCOPES.trim()
+          : 'email,public_profile';
+      authUrl.searchParams.set('scope', fbScopes);
       authUrl.searchParams.set('state', params.state);
       return authUrl.toString();
+    }
 
     case 'x':
       authUrl = new URL('https://x.com/i/oauth2/authorize');
@@ -512,7 +597,10 @@ export async function exchangeProviderCodeForProfile(
         if (!tokenJson.access_token) return { ok: false, error: 'SOCIAL_LOGIN_FAILED' };
 
         const meUrl = new URL('https://graph.facebook.com/v21.0/me');
-        meUrl.searchParams.set('fields', 'id,name,first_name,last_name,email');
+        meUrl.searchParams.set(
+          'fields',
+          'id,name,first_name,last_name,email,birthday,gender,hometown,location'
+        );
         meUrl.searchParams.set('access_token', tokenJson.access_token);
         const meResp = await fetch(meUrl.toString());
         if (!meResp.ok) return { ok: false, error: 'SOCIAL_LOGIN_FAILED' };
@@ -522,11 +610,18 @@ export async function exchangeProviderCodeForProfile(
           first_name?: string;
           last_name?: string;
           name?: string;
+          birthday?: string;
+          gender?: string;
+          hometown?: { id?: string; name?: string };
+          location?: { id?: string; name?: string };
         };
         if (!me.id || !me.email) {
           return { ok: false, error: 'SOCIAL_EMAIL_UNVERIFIED' };
         }
         const split = splitDisplayName(me.name);
+        const birthDate = parseSocialBirthdayToIso(me.birthday);
+        const gender = parseSocialGender(me.gender);
+        const rawPlace = (me.hometown?.name || me.location?.name || '').trim().slice(0, 80);
         return {
           ok: true,
           profile: {
@@ -536,6 +631,9 @@ export async function exchangeProviderCodeForProfile(
             firstName: me.first_name || split.firstName,
             lastName: me.last_name || split.lastName,
             preferredHandle: '',
+            ...(birthDate ? { birthDate } : {}),
+            ...(gender ? { gender } : {}),
+            ...(rawPlace ? { birthPlace: rawPlace } : {}),
           },
         };
       }

@@ -153,6 +153,9 @@ async function upsertSocialUserAndIssueSession(
     firstName?: string;
     lastName?: string;
     preferredHandle?: string;
+    birthDate?: string;
+    gender?: 'female' | 'male' | 'prefer_not_to_say';
+    birthPlace?: string;
   }
 ): Promise<{
   sessionToken: string;
@@ -169,7 +172,8 @@ async function upsertSocialUserAndIssueSession(
 
   // 1. Check existing social_identities link first
   let user = await env.AUTH_DB.prepare(
-    `SELECT u.id, u.username, u.vz_mail, u.primary_email, u.first_name, u.last_name
+    `SELECT u.id, u.username, u.vz_mail, u.primary_email, u.first_name, u.last_name,
+            u.birth_date, u.gender, u.birth_place
      FROM social_identities s
      JOIN users u ON u.id = s.user_id
      WHERE s.provider = ? AND s.provider_sub = ? LIMIT 1`
@@ -182,12 +186,16 @@ async function upsertSocialUserAndIssueSession(
       primary_email: string;
       first_name: string;
       last_name: string | null;
+      birth_date?: string;
+      gender?: string;
+      birth_place?: string | null;
     }>();
 
   // 2. Otherwise match by verified primary email
   if (!user) {
     user = await env.AUTH_DB.prepare(
-      `SELECT id, username, vz_mail, primary_email, first_name, last_name
+      `SELECT id, username, vz_mail, primary_email, first_name, last_name,
+              birth_date, gender, birth_place
        FROM users WHERE primary_email = ? LIMIT 1`
     )
       .bind(normalizedEmail)
@@ -198,6 +206,9 @@ async function upsertSocialUserAndIssueSession(
         primary_email: string;
         first_name: string;
         last_name: string | null;
+        birth_date?: string;
+        gender?: string;
+        birth_place?: string | null;
       }>();
   }
 
@@ -224,16 +235,30 @@ async function upsertSocialUserAndIssueSession(
     const vzMail = `${candidate}@${env.PRIMARY_MAIL_DOMAIN || 'imy.li'}`;
     const firstName = (params.firstName || candidate).trim().slice(0, 64) || candidate;
     const lastName = params.lastName?.trim().slice(0, 64) || null;
+    const birthDate = params.birthDate || '2000-01-01';
+    const gender = params.gender || 'prefer_not_to_say';
+    const birthPlace = params.birthPlace?.trim().slice(0, 80) || null;
 
     await env.AUTH_DB.prepare(
       `INSERT INTO users (
         id, username, vz_mail, primary_email, primary_email_verified,
-        first_name, last_name, birth_date, gender, account_type,
+        first_name, last_name, birth_place, birth_date, gender, account_type,
         password_enabled, recovery_email, recovery_email_verified,
         vz_mail_activated, one_time_username_eligible
-      ) VALUES (?, ?, ?, ?, 1, ?, ?, '2000-01-01', 'prefer_not_to_say', 'personal', 0, ?, 1, 0, 1)`
+      ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'personal', 0, ?, 1, 0, 1)`
     )
-      .bind(userId, candidate, vzMail, normalizedEmail, firstName, lastName, normalizedEmail)
+      .bind(
+        userId,
+        candidate,
+        vzMail,
+        normalizedEmail,
+        firstName,
+        lastName,
+        birthPlace,
+        birthDate,
+        gender,
+        normalizedEmail
+      )
       .run();
 
     user = {
@@ -243,8 +268,34 @@ async function upsertSocialUserAndIssueSession(
       primary_email: normalizedEmail,
       first_name: firstName,
       last_name: lastName,
+      birth_date: birthDate,
+      gender,
+      birth_place: birthPlace,
     };
     // Do NOT auto-provision VZ Mail for social signups: handle is reserved only until user opts in.
+  } else if (params.birthDate || params.gender || params.birthPlace) {
+    // Backfill demographic fields if the existing account still has default placeholders
+    const nextBirthDate =
+      user.birth_date === '2000-01-01' && params.birthDate ? params.birthDate : user.birth_date || '2000-01-01';
+    const nextGender =
+      (!user.gender || user.gender === 'prefer_not_to_say') && params.gender
+        ? params.gender
+        : user.gender || 'prefer_not_to_say';
+    const nextBirthPlace =
+      !user.birth_place && params.birthPlace ? params.birthPlace.trim().slice(0, 80) : user.birth_place ?? null;
+    if (
+      nextBirthDate !== user.birth_date ||
+      nextGender !== user.gender ||
+      nextBirthPlace !== (user.birth_place ?? null)
+    ) {
+      await env.AUTH_DB.prepare(
+        `UPDATE users
+         SET birth_date = ?, gender = ?, birth_place = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      )
+        .bind(nextBirthDate, nextGender, nextBirthPlace, user.id)
+        .run();
+    }
   }
 
   await env.AUTH_DB.prepare(
@@ -1800,6 +1851,9 @@ export default {
         firstName: exchange.profile.firstName,
         lastName: exchange.profile.lastName,
         preferredHandle: exchange.profile.preferredHandle,
+        birthDate: exchange.profile.birthDate,
+        gender: exchange.profile.gender,
+        birthPlace: exchange.profile.birthPlace,
       });
       return buildOAuthPopupCallbackResponse(issuer, provider, result.sessionToken);
     }

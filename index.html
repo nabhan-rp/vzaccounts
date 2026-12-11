@@ -17,8 +17,26 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('vz_theme_mode');
+          if (mode !== 'light' && mode !== 'dark' && mode !== 'system') mode = 'system';
+          var isDark =
+            mode === 'dark' ||
+            (mode === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.dataset.themeMode = mode;
+          root.dataset.theme = isDark ? 'dark' : 'light';
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#F0F4F9] text-[#1F1F1F] antialiased selection:bg-[#D3E3FD] selection:text-[#041E49]">
+  <body class="antialiased selection:bg-[#D3E3FD] selection:text-[#041E49] dark:selection:bg-[#1E3A5F] dark:selection:text-[#D3E3FD]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

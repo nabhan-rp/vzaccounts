@@ -9,7 +9,17 @@
  *  - apple, microsoft, tiktok, amazon, yahoo, linkedin, line, vk, yandex
  */
 
-import { base64UrlEncode } from './authCore';
+import { base64UrlEncode, type PhoneChannel } from './authCore';
+
+export const PHONE_CHANNELS: readonly PhoneChannel[] = ['whatsapp', 'telegram', 'sms'] as const;
+
+export interface PhoneChannelsConfig {
+  whatsapp: boolean;
+  telegram: boolean;
+  sms: boolean;
+  anyEnabled: boolean;
+  simulationMode: boolean;
+}
 
 export const OAUTH_SOCIAL_PROVIDERS = [
   'google',
@@ -102,6 +112,59 @@ export interface SocialEnvSource {
   AUTH0_ISSUER_URL?: string;
   AUTH0_CLIENT_ID?: string;
   VITE_AUTH0_CLIENT_ID?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  WHATSAPP_CLOUD_TOKEN?: string;
+  WHATSAPP_PHONE_NUMBER_ID?: string;
+  SMS_GATEWAY_URL?: string;
+  SMS_GATEWAY_API_KEY?: string;
+}
+
+export function getPhoneChannelsConfig(
+  env: SocialEnvSource,
+  options?: { allowLocalSimulation?: boolean }
+): PhoneChannelsConfig {
+  const whatsapp = Boolean(
+    env.WHATSAPP_CLOUD_TOKEN?.trim() && env.WHATSAPP_PHONE_NUMBER_ID?.trim()
+  );
+  const telegram = Boolean(env.TELEGRAM_BOT_TOKEN?.trim());
+  const sms = Boolean(env.SMS_GATEWAY_URL?.trim() && env.SMS_GATEWAY_API_KEY?.trim());
+  const hasReal = whatsapp || telegram || sms;
+
+  if (!hasReal && options?.allowLocalSimulation) {
+    return {
+      whatsapp: true,
+      telegram: true,
+      sms: true,
+      anyEnabled: true,
+      simulationMode: true,
+    };
+  }
+
+  return {
+    whatsapp,
+    telegram,
+    sms,
+    anyEnabled: hasReal,
+    simulationMode: false,
+  };
+}
+
+export function getActivePhoneChannels(config: PhoneChannelsConfig): PhoneChannel[] {
+  return PHONE_CHANNELS.filter((channel) => Boolean(config[channel]));
+}
+
+export function resolvePreferredPhoneChannel(
+  verifiedChannel: PhoneChannel | null | undefined,
+  config: PhoneChannelsConfig
+): { selected: PhoneChannel | null; matchedVerified: boolean } {
+  const active = getActivePhoneChannels(config);
+  if (active.length === 0) {
+    return { selected: null, matchedVerified: false };
+  }
+  if (verifiedChannel && active.includes(verifiedChannel)) {
+    return { selected: verifiedChannel, matchedVerified: true };
+  }
+  return { selected: active[0], matchedVerified: false };
 }
 
 export interface NormalizedSocialProfile {
@@ -291,9 +354,13 @@ export function getProviderCredentials(
   }
 }
 
-export function getSocialConfigStatus(env: SocialEnvSource): Record<OAuthSocialProvider, boolean> & {
+export function getSocialConfigStatus(
+  env: SocialEnvSource,
+  options?: { allowLocalSimulation?: boolean }
+): Record<OAuthSocialProvider, boolean> & {
   legacyAuthUrl: string;
   legacyOAuthReady: boolean;
+  phoneChannels: PhoneChannelsConfig;
 } {
   const legacyAuthUrl = (env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay').replace(/\/+$/, '');
   return {
@@ -312,6 +379,7 @@ export function getSocialConfigStatus(env: SocialEnvSource): Record<OAuthSocialP
     yandex: getProviderCredentials(env, 'yandex').ready,
     legacyAuthUrl,
     legacyOAuthReady: Boolean(env.VITE_AUTH0_CLIENT_ID || env.AUTH0_CLIENT_ID || legacyAuthUrl),
+    phoneChannels: getPhoneChannelsConfig(env, options),
   };
 }
 

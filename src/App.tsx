@@ -13,6 +13,7 @@ import { AccountHub } from './components/AccountHub';
 import { LoginFlow } from './components/LoginFlow';
 import { OAuthConsentView, type OAuthRequestParams } from './components/OAuthConsentView';
 import { RegisterFlow } from './components/RegisterFlow';
+import { ThemeProvider } from './lib/ThemeContext';
 
 type AppView = 'login' | 'register';
 
@@ -32,6 +33,14 @@ function parseOAuthParams(): OAuthRequestParams | null {
 }
 
 export default function App() {
+  return (
+    <ThemeProvider>
+      <AppContent />
+    </ThemeProvider>
+  );
+}
+
+function AppContent() {
   const {
     isAuthenticated: isAuth0Authenticated,
     user: auth0User,

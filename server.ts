@@ -36,10 +36,13 @@ import {
 import {
   buildProviderAuthorizeUrl,
   exchangeProviderCodeForProfile,
+  getActivePhoneChannels,
+  getPhoneChannelsConfig,
   getProviderCredentials,
   getSocialConfigStatus,
   isAnySocialProvider,
   isOAuthSocialProvider,
+  resolvePreferredPhoneChannel,
   type OAuthSocialProvider,
   type SocialEnvSource,
   type SocialProvider,
@@ -288,9 +291,66 @@ const pendingPhoneSetups = new Map<
   string,
   { phone: string; channel: PhoneChannel; codeHash: string; expiresAt: number }
 >();
+const phoneRecoveryOtps = new Map<
+  string,
+  { userId: string; channel: PhoneChannel; codeHash: string; expiresAt: number; attempts: number }
+>();
+const recoveryResetTokens = new Map<string, { userId: string; expiresAt: number }>();
 const oauthCodes = new Map<string, OAuthCodeRecord>();
 const oauthAccessTokens = new Map<string, { userId: string; clientId: string; scope: string; expiresAt: number }>();
 const rateLimits = new Map<string, { count: number; resetAt: number }>();
+
+// Seed a deterministic local preview account (non-production only) so phone OTP recovery
+// and channel auto-detection can be tested immediately in the local preview environment.
+if (!IS_PROD) {
+  const demoUserId = 'vzu_local_preview_1';
+  usersById.set(demoUserId, {
+    id: demoUserId,
+    username: 'nadia.putri',
+    vzMail: `nadia.putri@${VZ_MAIL_DOMAIN}`,
+    vzMailActivated: true,
+    vzMailActivatedAt: '2026-01-10T08:00:00.000Z',
+    oneTimeUsernameEligible: false,
+    oneTimeUsernameClaimedAt: null,
+    primaryEmail: 'nadia.putri@example.com',
+    primaryEmailVerified: true,
+    firstName: 'Nadia',
+    middleName: '',
+    lastName: 'Putri',
+    birthPlace: 'Jakarta',
+    birthDate: '1999-08-17',
+    gender: 'female',
+    customGender: '',
+    accountType: 'personal',
+    passwordHash: hashPasswordScrypt('NadiaDemo#2026'),
+    passwordEnabled: true,
+    recoveryEmail: 'nadia.recovery@example.com',
+    recoveryEmailVerified: true,
+    phoneNumber: '+6281234567890',
+    phoneChannel: 'whatsapp',
+    phoneVerified: true,
+    totpSecret: null,
+    totpEnabled: false,
+    recoveryPhraseWords: [
+      'aurora',
+      'bintang',
+      'cahaya',
+      'danau',
+      'embun',
+      'fajar',
+      'gelora',
+      'harmoni',
+      'intan',
+      'jelita',
+      'karsa',
+      'lentera',
+    ],
+    recoveryPhraseEnabled: true,
+    passkeys: [],
+    socialProviders: [],
+    createdAt: '2026-01-10T08:00:00.000Z',
+  });
+}
 
 type PublicJwkWithKid = JsonWebKey & { kid?: string };
 
@@ -521,7 +581,11 @@ async function createServer() {
   // ==========================================================================
   app.get('/api/auth/social/config', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(getSocialConfigStatus(process.env as SocialEnvSource));
+    res.json(
+      getSocialConfigStatus(process.env as SocialEnvSource, {
+        allowLocalSimulation: !IS_PROD,
+      })
+    );
   });
 
   function upsertLocalSocialUser(params: {
@@ -1385,6 +1449,172 @@ async function createServer() {
       });
     }
     return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+  });
+
+  // Phone OTP Account Recovery: Lookup verified channel -> Send OTP -> Verify OTP -> Optional Password Reset
+  app.post('/api/auth/recover/phone/lookup', (req, res) => {
+    const ip = req.ip || 'local';
+    if (!checkRateLimitLocal(`recover_phone_lookup:${ip}`, 20, 600_000)) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+    const phoneConfig = getPhoneChannelsConfig(process.env as SocialEnvSource, {
+      allowLocalSimulation: !IS_PROD,
+    });
+    if (!phoneConfig.anyEnabled) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    const { phone } = req.body as { phone?: string };
+    const check = validatePhoneNumber(phone ?? '');
+    if (!check.valid) {
+      return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
+    }
+    const found = Array.from(usersById.values()).find(
+      (u) => u.phoneVerified && u.phoneNumber === check.normalized
+    );
+    if (!found) {
+      return res.status(404).json({ ok: false, error: 'PHONE_NOT_FOUND' });
+    }
+    const preferred = resolvePreferredPhoneChannel(found.phoneChannel, phoneConfig);
+    return res.json({
+      ok: true,
+      normalizedPhone: check.normalized,
+      maskedPhone: maskPhone(check.normalized),
+      verifiedChannel: found.phoneChannel,
+      recommendedChannel: preferred.selected,
+      matchedVerifiedChannel: preferred.matchedVerified,
+      activeChannels: getActivePhoneChannels(phoneConfig),
+      simulationMode: phoneConfig.simulationMode,
+    });
+  });
+
+  app.post('/api/auth/recover/phone/send', (req, res) => {
+    const ip = req.ip || 'local';
+    const { phone, channel } = req.body as { phone?: string; channel?: PhoneChannel };
+    const check = validatePhoneNumber(phone ?? '');
+    if (!check.valid) {
+      return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
+    }
+    if (!checkRateLimitLocal(`recover_phone_send:${ip}:${check.normalized}`, 6, 600_000)) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+    const phoneConfig = getPhoneChannelsConfig(process.env as SocialEnvSource, {
+      allowLocalSimulation: !IS_PROD,
+    });
+    if (!phoneConfig.anyEnabled) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    const found = Array.from(usersById.values()).find(
+      (u) => u.phoneVerified && u.phoneNumber === check.normalized
+    );
+    if (!found) {
+      return res.status(404).json({ ok: false, error: 'PHONE_NOT_FOUND' });
+    }
+
+    const preferred = resolvePreferredPhoneChannel(found.phoneChannel, phoneConfig);
+    const chosenChannel: PhoneChannel | null =
+      channel === 'whatsapp' || channel === 'telegram' || channel === 'sms'
+        ? phoneConfig[channel]
+          ? channel
+          : null
+        : preferred.selected;
+    if (!chosenChannel) {
+      return res.status(400).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+
+    const code = generateOtp6();
+    phoneRecoveryOtps.set(check.normalized, {
+      userId: found.id,
+      channel: chosenChannel,
+      codeHash: sha256(code),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      attempts: 0,
+    });
+
+    return res.json({
+      ok: true,
+      normalizedPhone: check.normalized,
+      destination: maskPhone(check.normalized),
+      channel: chosenChannel,
+      verifiedChannel: found.phoneChannel,
+      ...(!IS_PROD && phoneConfig.simulationMode ? { previewCode: code } : {}),
+    });
+  });
+
+  app.post('/api/auth/recover/phone/verify', (req, res) => {
+    const { phone, code } = req.body as { phone?: string; code?: string };
+    const check = validatePhoneNumber(phone ?? '');
+    if (!check.valid || !code?.trim()) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+    const rec = phoneRecoveryOtps.get(check.normalized);
+    if (!rec || rec.expiresAt < Date.now()) {
+      phoneRecoveryOtps.delete(check.normalized);
+      return res.status(400).json({ ok: false, error: 'CODE_EXPIRED' });
+    }
+    if (rec.attempts >= 5) {
+      phoneRecoveryOtps.delete(check.normalized);
+      return res.status(429).json({ ok: false, error: 'TOO_MANY_ATTEMPTS' });
+    }
+    if (!constantTimeEqualString(sha256(code.trim()), rec.codeHash)) {
+      rec.attempts += 1;
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+
+    phoneRecoveryOtps.delete(check.normalized);
+    const user = usersById.get(rec.userId);
+    if (!user) {
+      return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
+    }
+
+    const token = issueSession(res, user, ['recovery_phone', rec.channel]);
+    const resetToken = crypto.randomBytes(24).toString('base64url');
+    recoveryResetTokens.set(sha256(resetToken), {
+      userId: user.id,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+
+    return res.json({
+      ok: true,
+      recovered: true,
+      channel: rec.channel,
+      token,
+      resetToken,
+      user: serializeUserPublic(user),
+    });
+  });
+
+  app.post('/api/auth/recover/phone/reset-password', (req, res) => {
+    const { resetToken, newPassword } = req.body as {
+      resetToken?: string;
+      newPassword?: string;
+    };
+    if (!resetToken || typeof resetToken !== 'string') {
+      return res.status(400).json({ ok: false, error: 'RESET_TOKEN_EXPIRED' });
+    }
+    const tokenHash = sha256(resetToken);
+    const rec = recoveryResetTokens.get(tokenHash);
+    if (!rec || rec.expiresAt < Date.now()) {
+      recoveryResetTokens.delete(tokenHash);
+      return res.status(400).json({ ok: false, error: 'RESET_TOKEN_EXPIRED' });
+    }
+    const pwCheck = evaluatePasswordStrength(newPassword ?? '');
+    if (!pwCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'WEAK_PASSWORD' });
+    }
+    const user = usersById.get(rec.userId);
+    if (!user) {
+      recoveryResetTokens.delete(tokenHash);
+      return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
+    }
+
+    user.passwordHash = hashPasswordScrypt(newPassword!);
+    user.passwordEnabled = true;
+    recoveryResetTokens.delete(tokenHash);
+
+    return res.json({
+      ok: true,
+      user: serializeUserPublic(user),
+    });
   });
 
   // ==========================================================================

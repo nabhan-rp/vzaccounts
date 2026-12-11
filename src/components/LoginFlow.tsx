@@ -22,7 +22,9 @@ import {
   type SocialConfigResponse,
 } from '../lib/apiClient';
 import { DICTIONARY, type Locale } from '../lib/i18n';
+import { getActivePhoneChannels } from '../lib/socialOAuth';
 import { AuthShell } from './AuthShell';
+import { PhoneRecoverySection } from './PhoneRecoverySection';
 import {
   PRIMARY_SOCIAL_PROVIDERS,
   SOCIAL_PROVIDER_LABELS,
@@ -121,6 +123,13 @@ export function LoginFlow({
     yandex: false,
     legacyAuthUrl: 'https://legacy.accounts.vz.gay',
     legacyOAuthReady: true,
+    phoneChannels: {
+      whatsapp: false,
+      telegram: false,
+      sms: false,
+      anyEnabled: false,
+      simulationMode: false,
+    },
   });
 
   useEffect(() => {
@@ -144,6 +153,7 @@ export function LoginFlow({
         yandex: Boolean(res.data.yandex),
         legacyAuthUrl: res.data.legacyAuthUrl || prev.legacyAuthUrl,
         legacyOAuthReady: res.data.legacyOAuthReady ?? prev.legacyOAuthReady,
+        phoneChannels: res.data.phoneChannels ?? prev.phoneChannels,
       }));
     })();
     return () => {
@@ -217,13 +227,17 @@ export function LoginFlow({
   }
 
   // Recovery step
-  const [recoverTab, setRecoverTab] = useState<'email' | 'phrase'>('email');
+  const [recoverTab, setRecoverTab] = useState<'email' | 'phone' | 'phrase'>('email');
   const [recoverEmail, setRecoverEmail] = useState('');
   const [recoverPhrase, setRecoverPhrase] = useState('');
   const [recoveredHandle, setRecoveredHandle] = useState<{
     username: string;
     vzMail: string;
   } | null>(null);
+  const phoneRecoveryEnabled = Boolean(socialConfig.phoneChannels?.anyEnabled);
+  const activePhoneChannels = getActivePhoneChannels(socialConfig.phoneChannels);
+  const effectiveRecoverTab =
+    recoverTab === 'phone' && !phoneRecoveryEnabled ? 'email' : recoverTab;
 
   useEffect(() => {
     function handleOutsideClick(e: MouseEvent) {
@@ -531,7 +545,7 @@ export function LoginFlow({
     subtitle = t.twoFactorSubtitle;
   } else if (step === 'recover') {
     title = t.recoverTitle;
-    subtitle = t.recoverSubtitle;
+    subtitle = phoneRecoveryEnabled ? t.recoverSubtitleWithPhone : t.recoverSubtitle;
   }
 
   return (
@@ -1071,7 +1085,10 @@ export function LoginFlow({
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
-                {(['telegram', 'whatsapp', 'sms'] as PhoneChannel[]).map((ch) => (
+                {(activePhoneChannels.length > 0
+                  ? activePhoneChannels
+                  : (['telegram', 'whatsapp', 'sms'] as PhoneChannel[])
+                ).map((ch) => (
                   <button
                     key={ch}
                     type="button"
@@ -1137,98 +1154,137 @@ export function LoginFlow({
 
       {/* ACCOUNT RECOVERY VIEW */}
       {step === 'recover' && (
-        <form onSubmit={handleRecoverSubmit} className="space-y-4">
-          <ErrorBanner message={error} />
-
-          <div className="flex gap-1 rounded-xl bg-[#F0F4F9] p-1">
+        <div className="space-y-4">
+          <div
+            role="tablist"
+            aria-label={locale === 'id' ? 'Metode pemulihan akun' : 'Account recovery methods'}
+            className="flex gap-1 rounded-xl bg-[#F0F4F9] p-1 dark:bg-[#13171E]"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={effectiveRecoverTab === 'email'}
               onClick={() => {
                 setRecoverTab('email');
                 setError('');
               }}
               className={`flex-1 rounded-lg py-2 text-xs font-medium transition-colors ${
-                recoverTab === 'email'
-                  ? 'bg-white text-[#1F1F1F] shadow-xs'
-                  : 'text-[#444746] hover:text-[#1F1F1F]'
+                effectiveRecoverTab === 'email'
+                  ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#242A35] dark:text-[#E6E9EF]'
+                  : 'text-[#444746] hover:text-[#1F1F1F] dark:text-[#A8B0BC] dark:hover:text-[#E6E9EF]'
               }`}
             >
               {locale === 'id' ? 'Email pemulihan' : 'Recovery email'}
             </button>
+
+            {phoneRecoveryEnabled && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveRecoverTab === 'phone'}
+                onClick={() => {
+                  setRecoverTab('phone');
+                  setError('');
+                }}
+                className={`flex-1 rounded-lg py-2 text-xs font-medium transition-colors ${
+                  effectiveRecoverTab === 'phone'
+                    ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#242A35] dark:text-[#E6E9EF]'
+                    : 'text-[#444746] hover:text-[#1F1F1F] dark:text-[#A8B0BC] dark:hover:text-[#E6E9EF]'
+                }`}
+              >
+                {locale === 'id' ? 'Nomor Telepon' : 'Phone Number'}
+              </button>
+            )}
+
             <button
               type="button"
+              role="tab"
+              aria-selected={effectiveRecoverTab === 'phrase'}
               onClick={() => {
                 setRecoverTab('phrase');
                 setError('');
               }}
               className={`flex-1 rounded-lg py-2 text-xs font-medium transition-colors ${
-                recoverTab === 'phrase'
-                  ? 'bg-white text-[#1F1F1F] shadow-xs'
-                  : 'text-[#444746] hover:text-[#1F1F1F]'
+                effectiveRecoverTab === 'phrase'
+                  ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#242A35] dark:text-[#E6E9EF]'
+                  : 'text-[#444746] hover:text-[#1F1F1F] dark:text-[#A8B0BC] dark:hover:text-[#E6E9EF]'
               }`}
             >
               {locale === 'id' ? '12 Kata Pemulihan' : '12-Word Phrase'}
             </button>
           </div>
 
-          {recoverTab === 'email' ? (
-            <FloatingInput
-              label={t.existingEmailLabel}
-              type="email"
-              value={recoverEmail}
-              onChange={(e) => setRecoverEmail(e.target.value)}
-              autoFocus
-              required
+          {effectiveRecoverTab === 'phone' ? (
+            <PhoneRecoverySection
+              locale={locale}
+              phoneChannels={socialConfig.phoneChannels}
+              onBack={resetToIdentifier}
+              onAuthenticated={onAuthenticated}
             />
           ) : (
-            <div>
-              <label
-                htmlFor="vz-recover-phrase"
-                className="mb-1.5 block text-xs font-medium text-[#444746]"
-              >
-                {locale === 'id'
-                  ? 'Masukkan 12 kata pemulihan Anda dipisahkan spasi'
-                  : 'Enter your 12 recovery words separated by spaces'}
-              </label>
-              <textarea
-                id="vz-recover-phrase"
-                rows={3}
-                value={recoverPhrase}
-                onChange={(e) => setRecoverPhrase(e.target.value)}
-                className="w-full rounded-lg border border-[#747775] p-3 font-mono text-sm text-[#1F1F1F] focus:border-[#0B57D0] focus:outline-none"
-                required
-              />
-            </div>
-          )}
+            <form onSubmit={handleRecoverSubmit} className="space-y-4">
+              <ErrorBanner message={error} />
 
-          {recoveredHandle && (
-            <div className="rounded-xl border border-[#C4EED0] bg-[#F2FBF5] p-4 text-sm text-[#146C2E]">
-              <p className="font-medium">
-                {locale === 'id' ? 'Akun ditemukan:' : 'Account found:'}
-              </p>
-              <p className="mt-1 text-[#1F1F1F]">
-                @{recoveredHandle.username} · {recoveredHandle.vzMail}
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setIdentifier(recoveredHandle.username);
-                  setStep('identifier');
-                }}
-                className="mt-2 text-xs font-medium text-[#0B57D0] hover:underline"
-              >
-                {locale === 'id' ? 'Gunakan akun ini untuk masuk' : 'Use this account to sign in'}
-              </button>
-            </div>
-          )}
+              {effectiveRecoverTab === 'email' ? (
+                <FloatingInput
+                  label={t.existingEmailLabel}
+                  type="email"
+                  value={recoverEmail}
+                  onChange={(e) => setRecoverEmail(e.target.value)}
+                  autoFocus
+                  required
+                />
+              ) : (
+                <div>
+                  <label
+                    htmlFor="vz-recover-phrase"
+                    className="mb-1.5 block text-xs font-medium text-[#444746]"
+                  >
+                    {locale === 'id'
+                      ? 'Masukkan 12 kata pemulihan Anda dipisahkan spasi'
+                      : 'Enter your 12 recovery words separated by spaces'}
+                  </label>
+                  <textarea
+                    id="vz-recover-phrase"
+                    rows={3}
+                    value={recoverPhrase}
+                    onChange={(e) => setRecoverPhrase(e.target.value)}
+                    className="w-full rounded-lg border border-[#747775] bg-white p-3 font-mono text-sm text-[#1F1F1F] focus:border-[#0B57D0] focus:outline-none dark:border-[#4B5563] dark:bg-[#1B1F27] dark:text-[#E6E9EF] dark:focus:border-[#8AB4F8]"
+                    required
+                  />
+                </div>
+              )}
 
-          <div className="flex items-center justify-between pt-4">
-            <TextButton onClick={resetToIdentifier}>{t.back}</TextButton>
-            <PrimaryButton type="submit" loading={loading}>
-              {t.next}
-            </PrimaryButton>
-          </div>
-        </form>
+              {recoveredHandle && (
+                <div className="rounded-xl border border-[#C4EED0] bg-[#F2FBF5] p-4 text-sm text-[#146C2E]">
+                  <p className="font-medium">
+                    {locale === 'id' ? 'Akun ditemukan:' : 'Account found:'}
+                  </p>
+                  <p className="mt-1 text-[#1F1F1F]">
+                    @{recoveredHandle.username} · {recoveredHandle.vzMail}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIdentifier(recoveredHandle.username);
+                      setStep('identifier');
+                    }}
+                    className="mt-2 text-xs font-medium text-[#0B57D0] hover:underline"
+                  >
+                    {locale === 'id' ? 'Gunakan akun ini untuk masuk' : 'Use this account to sign in'}
+                  </button>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between pt-4">
+                <TextButton onClick={resetToIdentifier}>{t.back}</TextButton>
+                <PrimaryButton type="submit" loading={loading}>
+                  {t.next}
+                </PrimaryButton>
+              </div>
+            </form>
+          )}
+        </div>
       )}
 
       {/* MORE SOCIAL PROVIDERS PICKER MODAL (X, GitHub, TikTok, Amazon, Yahoo, LinkedIn, LINE + secret-gated Apple/VK) */}

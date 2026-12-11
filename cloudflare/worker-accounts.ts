@@ -50,9 +50,12 @@ import {
 import {
   buildProviderAuthorizeUrl,
   exchangeProviderCodeForProfile,
+  getActivePhoneChannels,
+  getPhoneChannelsConfig,
   getProviderCredentials,
   getSocialConfigStatus,
   isOAuthSocialProvider,
+  resolvePreferredPhoneChannel,
   type OAuthSocialProvider,
   type SocialEnvSource,
   type SocialProvider,
@@ -538,6 +541,99 @@ async function dispatchPhoneOtp(
   }
 
   return false;
+}
+
+function maskPhoneWorker(phone: string): string {
+  if (phone.length <= 6) return phone;
+  return `${phone.slice(0, 4)}••••${phone.slice(-3)}`;
+}
+
+async function loadPublicUserById(
+  env: Env,
+  userId: string
+): Promise<Record<string, unknown> | null> {
+  const row = await env.AUTH_DB.prepare(
+    `SELECT id, username, vz_mail, vz_mail_activated, vz_mail_activated_at,
+            one_time_username_eligible, one_time_username_claimed_at,
+            primary_email, primary_email_verified,
+            first_name, middle_name, last_name, birth_place, birth_date,
+            gender, custom_gender, account_type, password_enabled,
+            recovery_email, recovery_email_verified,
+            phone_number, phone_channel, phone_verified, created_at
+     FROM users WHERE id = ? AND status = 'active' LIMIT 1`
+  )
+    .bind(userId)
+    .first<Record<string, string | number | null>>();
+  if (!row) return null;
+
+  const methodsRes = await env.AUTH_DB.prepare(
+    `SELECT id, method_type, label, enabled, created_at
+     FROM user_2fa_methods WHERE user_id = ? AND enabled = 1`
+  )
+    .bind(userId)
+    .all<{
+      id: string;
+      method_type: TwoFactorMethodType;
+      label: string;
+      enabled: number;
+      created_at: string;
+    }>();
+
+  const socialRes = await env.AUTH_DB.prepare(
+    `SELECT provider, provider_email, linked_at
+     FROM social_identities WHERE user_id = ?`
+  )
+    .bind(userId)
+    .all<{ provider: string; provider_email: string | null; linked_at: string }>();
+
+  const methods = methodsRes.results ?? [];
+  const enabled2faMethods = Array.from(new Set(methods.map((m) => m.method_type)));
+  const passkeys = methods
+    .filter((m) => m.method_type === 'passkey')
+    .map((m) => ({ id: m.id, label: m.label, createdAt: m.created_at }));
+
+  const firstName = String(row.first_name ?? '');
+  const middleName = String(row.middle_name ?? '');
+  const lastName = String(row.last_name ?? '');
+
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    vzMail: String(row.vz_mail),
+    vzMailActivated: Boolean(row.vz_mail_activated),
+    vzMailActivatedAt: row.vz_mail_activated_at ? String(row.vz_mail_activated_at) : null,
+    oneTimeUsernameEligible: Boolean(row.one_time_username_eligible),
+    oneTimeUsernameClaimedAt: row.one_time_username_claimed_at
+      ? String(row.one_time_username_claimed_at)
+      : null,
+    primaryEmail: String(row.primary_email),
+    primaryEmailVerified: Boolean(row.primary_email_verified),
+    firstName,
+    middleName,
+    lastName,
+    fullName: [firstName, middleName, lastName].filter(Boolean).join(' '),
+    birthPlace: String(row.birth_place ?? ''),
+    birthDate: String(row.birth_date ?? '2000-01-01'),
+    gender: String(row.gender ?? 'prefer_not_to_say'),
+    customGender: String(row.custom_gender ?? ''),
+    accountType: String(row.account_type ?? 'personal'),
+    passwordEnabled: Boolean(row.password_enabled),
+    recoveryEmail: row.recovery_email ? String(row.recovery_email) : null,
+    recoveryEmailVerified: Boolean(row.recovery_email_verified),
+    phoneNumber: row.phone_number ? String(row.phone_number) : null,
+    phoneChannel: String(row.phone_channel ?? 'telegram'),
+    phoneVerified: Boolean(row.phone_verified),
+    totpEnabled: enabled2faMethods.includes('totp'),
+    recoveryPhraseEnabled: enabled2faMethods.includes('recovery_phrase'),
+    passkeys,
+    enabled2faMethods,
+    socialProviders: (socialRes.results ?? []).map((s) => ({
+      provider: s.provider,
+      email: s.provider_email ?? String(row.primary_email),
+      linkedAt: s.linked_at,
+    })),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+  };
 }
 
 async function notifyVzMailProvision(env: Env, username: string): Promise<void> {
@@ -2364,14 +2460,274 @@ export default {
       const body = (await request.json()) as { phone?: string; channel?: PhoneChannel };
       const phoneCheck = validatePhoneNumber(body.phone ?? '');
       if (!phoneCheck.valid) return json({ ok: false, error: 'INVALID_PHONE' }, 400);
+      const phoneConfig = getPhoneChannelsConfig(env);
       const channel: PhoneChannel =
         body.channel === 'whatsapp' || body.channel === 'sms' ? body.channel : 'telegram';
+      if (!phoneConfig[channel]) {
+        return json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' }, 400);
+      }
       const code = generateNumericOtp(6);
       await env.SESSION_KV.put(`phone_otp:${phoneCheck.normalized}`, await sha256Hex(code), {
         expirationTtl: 600,
       });
-      await dispatchPhoneOtp(env, channel, phoneCheck.normalized, code);
+      const delivered = await dispatchPhoneOtp(env, channel, phoneCheck.normalized, code);
+      if (!delivered) {
+        return json({ ok: false, error: 'PHONE_DELIVERY_FAILED' }, 503);
+      }
       return json({ ok: true, channel });
+    }
+
+    // Account Recovery: Recovery Email or 12-Word Phrase (Worker parity)
+    if (path === '/api/auth/recover' && request.method === 'POST') {
+      const allowed = await checkRateLimit(env.SESSION_KV, `recover:${clientIp ?? 'anon'}`, 15, 600);
+      if (!allowed) return json({ ok: false, error: 'RATE_LIMITED' }, 429);
+      const body = (await request.json()) as { recoveryEmail?: string; phrase?: string };
+      if (body.recoveryEmail) {
+        const clean = body.recoveryEmail.trim().toLowerCase();
+        const found = await env.AUTH_DB.prepare(
+          `SELECT username, vz_mail FROM users
+           WHERE (primary_email = ? OR recovery_email = ?) AND status = 'active' LIMIT 1`
+        )
+          .bind(clean, clean)
+          .first<{ username: string; vz_mail: string }>();
+        if (!found) return json({ ok: false, error: 'ACCOUNT_NOT_FOUND' }, 404);
+        return json({ ok: true, username: found.username, vzMail: found.vz_mail });
+      }
+      if (body.phrase) {
+        const phraseHash = await sha256Hex(normalizeRecoveryPhrase(body.phrase));
+        const match = await env.AUTH_DB.prepare(
+          `SELECT m.user_id FROM user_2fa_methods m
+           JOIN users u ON u.id = m.user_id
+           WHERE m.method_type = 'recovery_phrase' AND m.enabled = 1
+             AND m.secret_hash = ? AND u.status = 'active' LIMIT 1`
+        )
+          .bind(phraseHash)
+          .first<{ user_id: string }>();
+        if (!match) return json({ ok: false, error: 'PHRASE_NOT_FOUND' }, 404);
+        const publicUser = await loadPublicUserById(env, match.user_id);
+        if (!publicUser) return json({ ok: false, error: 'ACCOUNT_NOT_FOUND' }, 404);
+        const sessionToken = randomToken(32);
+        await env.SESSION_KV.put(
+          `sess:${await sha256Hex(sessionToken)}`,
+          JSON.stringify({
+            userId: match.user_id,
+            username: String(publicUser.username),
+            vzMail: String(publicUser.vzMail),
+            amr: ['recovery_phrase'],
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 1000 * 60 * 60 * 24 * 14,
+          }),
+          { expirationTtl: 60 * 60 * 24 * 14 }
+        );
+        return json(
+          { ok: true, recovered: true, token: sessionToken, user: publicUser },
+          200,
+          { 'Set-Cookie': buildSessionCookie(sessionToken) }
+        );
+      }
+      return json({ ok: false, error: 'INVALID_REQUEST' }, 400);
+    }
+
+    // Account Recovery via Phone OTP (Secret-Gated in Production, Auto-Detects Verified Channel)
+    if (path === '/api/auth/recover/phone/lookup' && request.method === 'POST') {
+      const allowed = await checkRateLimit(
+        env.SESSION_KV,
+        `recover_phone_lookup:${clientIp ?? 'anon'}`,
+        15,
+        600
+      );
+      if (!allowed) return json({ ok: false, error: 'RATE_LIMITED' }, 429);
+      const phoneConfig = getPhoneChannelsConfig(env);
+      if (!phoneConfig.anyEnabled) {
+        return json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' }, 503);
+      }
+      const body = (await request.json()) as { phone?: string };
+      const phoneCheck = validatePhoneNumber(body.phone ?? '');
+      if (!phoneCheck.valid) return json({ ok: false, error: 'INVALID_PHONE' }, 400);
+
+      const found = await env.AUTH_DB.prepare(
+        `SELECT id, phone_channel FROM users
+         WHERE phone_number = ? AND phone_verified = 1 AND status = 'active' LIMIT 1`
+      )
+        .bind(phoneCheck.normalized)
+        .first<{ id: string; phone_channel: string | null }>();
+      if (!found) return json({ ok: false, error: 'PHONE_NOT_FOUND' }, 404);
+
+      const verifiedChannel: PhoneChannel =
+        found.phone_channel === 'whatsapp' || found.phone_channel === 'sms'
+          ? found.phone_channel
+          : 'telegram';
+      const preferred = resolvePreferredPhoneChannel(verifiedChannel, phoneConfig);
+      return json({
+        ok: true,
+        normalizedPhone: phoneCheck.normalized,
+        maskedPhone: maskPhoneWorker(phoneCheck.normalized),
+        verifiedChannel,
+        recommendedChannel: preferred.selected,
+        matchedVerifiedChannel: preferred.matchedVerified,
+        activeChannels: getActivePhoneChannels(phoneConfig),
+        simulationMode: false,
+      });
+    }
+
+    if (path === '/api/auth/recover/phone/send' && request.method === 'POST') {
+      const body = (await request.json()) as { phone?: string; channel?: PhoneChannel };
+      const phoneCheck = validatePhoneNumber(body.phone ?? '');
+      if (!phoneCheck.valid) return json({ ok: false, error: 'INVALID_PHONE' }, 400);
+
+      const allowed = await checkRateLimit(
+        env.SESSION_KV,
+        `recover_phone_send:${clientIp ?? 'anon'}:${phoneCheck.normalized}`,
+        5,
+        600
+      );
+      if (!allowed) return json({ ok: false, error: 'RATE_LIMITED' }, 429);
+
+      const phoneConfig = getPhoneChannelsConfig(env);
+      if (!phoneConfig.anyEnabled) {
+        return json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' }, 503);
+      }
+
+      const found = await env.AUTH_DB.prepare(
+        `SELECT id, phone_channel FROM users
+         WHERE phone_number = ? AND phone_verified = 1 AND status = 'active' LIMIT 1`
+      )
+        .bind(phoneCheck.normalized)
+        .first<{ id: string; phone_channel: string | null }>();
+      if (!found) return json({ ok: false, error: 'PHONE_NOT_FOUND' }, 404);
+
+      const verifiedChannel: PhoneChannel =
+        found.phone_channel === 'whatsapp' || found.phone_channel === 'sms'
+          ? found.phone_channel
+          : 'telegram';
+      const preferred = resolvePreferredPhoneChannel(verifiedChannel, phoneConfig);
+      const chosenChannel: PhoneChannel | null =
+        body.channel === 'whatsapp' || body.channel === 'telegram' || body.channel === 'sms'
+          ? phoneConfig[body.channel]
+            ? body.channel
+            : null
+          : preferred.selected;
+      if (!chosenChannel) {
+        return json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' }, 400);
+      }
+
+      const code = generateNumericOtp(6);
+      const codeHash = await sha256Hex(code);
+      await env.SESSION_KV.put(
+        `recover_phone_otp:${phoneCheck.normalized}`,
+        JSON.stringify({ userId: found.id, channel: chosenChannel, codeHash, attempts: 0 }),
+        { expirationTtl: 600 }
+      );
+
+      const delivered = await dispatchPhoneOtp(env, chosenChannel, phoneCheck.normalized, code);
+      if (!delivered) {
+        await env.SESSION_KV.delete(`recover_phone_otp:${phoneCheck.normalized}`);
+        return json({ ok: false, error: 'PHONE_DELIVERY_FAILED' }, 503);
+      }
+
+      return json({
+        ok: true,
+        normalizedPhone: phoneCheck.normalized,
+        destination: maskPhoneWorker(phoneCheck.normalized),
+        channel: chosenChannel,
+        verifiedChannel,
+      });
+    }
+
+    if (path === '/api/auth/recover/phone/verify' && request.method === 'POST') {
+      const body = (await request.json()) as { phone?: string; code?: string };
+      const phoneCheck = validatePhoneNumber(body.phone ?? '');
+      if (!phoneCheck.valid || !body.code?.trim()) {
+        return json({ ok: false, error: 'INVALID_CODE' }, 400);
+      }
+
+      const key = `recover_phone_otp:${phoneCheck.normalized}`;
+      const raw = await env.SESSION_KV.get(key);
+      if (!raw) return json({ ok: false, error: 'CODE_EXPIRED' }, 400);
+
+      const rec = JSON.parse(raw) as {
+        userId: string;
+        channel: PhoneChannel;
+        codeHash: string;
+        attempts: number;
+      };
+      if (rec.attempts >= 5) {
+        await env.SESSION_KV.delete(key);
+        return json({ ok: false, error: 'TOO_MANY_ATTEMPTS' }, 429);
+      }
+
+      const candidateHash = await sha256Hex(body.code.trim());
+      if (!constantTimeEqualString(candidateHash, rec.codeHash)) {
+        await env.SESSION_KV.put(key, JSON.stringify({ ...rec, attempts: rec.attempts + 1 }), {
+          expirationTtl: 600,
+        });
+        return json({ ok: false, error: 'INVALID_CODE' }, 400);
+      }
+
+      await env.SESSION_KV.delete(key);
+      const publicUser = await loadPublicUserById(env, rec.userId);
+      if (!publicUser) return json({ ok: false, error: 'ACCOUNT_NOT_FOUND' }, 404);
+
+      const sessionToken = randomToken(32);
+      await env.SESSION_KV.put(
+        `sess:${await sha256Hex(sessionToken)}`,
+        JSON.stringify({
+          userId: rec.userId,
+          username: String(publicUser.username),
+          vzMail: String(publicUser.vzMail),
+          amr: ['recovery_phone', rec.channel],
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 1000 * 60 * 60 * 24 * 14,
+        }),
+        { expirationTtl: 60 * 60 * 24 * 14 }
+      );
+
+      const resetToken = randomToken(24);
+      await env.SESSION_KV.put(
+        `recover_reset:${await sha256Hex(resetToken)}`,
+        JSON.stringify({ userId: rec.userId }),
+        { expirationTtl: 600 }
+      );
+
+      return json(
+        {
+          ok: true,
+          recovered: true,
+          channel: rec.channel,
+          token: sessionToken,
+          resetToken,
+          user: publicUser,
+        },
+        200,
+        { 'Set-Cookie': buildSessionCookie(sessionToken) }
+      );
+    }
+
+    if (path === '/api/auth/recover/phone/reset-password' && request.method === 'POST') {
+      const body = (await request.json()) as { resetToken?: string; newPassword?: string };
+      if (!body.resetToken || typeof body.resetToken !== 'string') {
+        return json({ ok: false, error: 'RESET_TOKEN_EXPIRED' }, 400);
+      }
+      const key = `recover_reset:${await sha256Hex(body.resetToken)}`;
+      const raw = await env.SESSION_KV.get(key);
+      if (!raw) return json({ ok: false, error: 'RESET_TOKEN_EXPIRED' }, 400);
+      const { userId } = JSON.parse(raw) as { userId: string };
+
+      const pwCheck = evaluatePasswordStrength(body.newPassword ?? '');
+      if (!pwCheck.valid) return json({ ok: false, error: 'WEAK_PASSWORD' }, 400);
+
+      const passwordHash = await hashPasswordWorker(body.newPassword!);
+      await env.AUTH_DB.prepare(
+        `UPDATE users SET password_hash = ?, password_enabled = 1, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND status = 'active'`
+      )
+        .bind(passwordHash, userId)
+        .run();
+
+      await env.SESSION_KV.delete(key);
+      const publicUser = await loadPublicUserById(env, userId);
+      if (!publicUser) return json({ ok: false, error: 'ACCOUNT_NOT_FOUND' }, 404);
+      return json({ ok: true, user: publicUser });
     }
 
     if (path === '/api/auth/session' && request.method === 'GET') {

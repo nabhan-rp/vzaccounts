@@ -26,14 +26,18 @@ import {
   OAUTH_SOCIAL_PROVIDERS,
   PRIMARY_SOCIAL_PROVIDERS,
   buildProviderAuthorizeUrl,
+  getActivePhoneChannels,
+  getPhoneChannelsConfig,
   getSocialConfigStatus,
   getVisibleExtendedSocialProviders,
   isAnySocialProvider,
   isOAuthSocialProvider,
   parseSocialBirthdayToIso,
   parseSocialGender,
+  resolvePreferredPhoneChannel,
   type SocialEnvSource,
 } from './socialOAuth';
+import { isThemeMode, resolveTheme } from './theme';
 
 test('username validation enforces rules and blocks vzbuilder/vzmail reserved & anti-abuse handles', () => {
   assert.equal(validateUsername('budi.santoso').valid, true);
@@ -619,4 +623,73 @@ test('OIDC client registration validator enforces strict ID, HTTPS redirect URI,
   });
   assert.equal(badScope.valid, false);
   if (!badScope.valid) assert.equal(badScope.reason, 'UNSUPPORTED_SCOPE');
+});
+
+test('phone recovery channels are hidden in production when secrets are empty and auto-detect verified channel', () => {
+  // Production mode (allowLocalSimulation omitted/false) with no secrets -> hidden completely
+  const prodEmpty = getPhoneChannelsConfig({});
+  assert.deepEqual(prodEmpty, {
+    whatsapp: false,
+    telegram: false,
+    sms: false,
+    anyEnabled: false,
+    simulationMode: false,
+  });
+  assert.deepEqual(getActivePhoneChannels(prodEmpty), []);
+  assert.deepEqual(resolvePreferredPhoneChannel('whatsapp', prodEmpty), {
+    selected: null,
+    matchedVerified: false,
+  });
+
+  // Production mode with only WhatsApp + Telegram secrets -> only those 2 active, SMS hidden
+  const prodPartial = getPhoneChannelsConfig({
+    WHATSAPP_CLOUD_TOKEN: 'wa_tok',
+    WHATSAPP_PHONE_NUMBER_ID: '123456',
+    TELEGRAM_BOT_TOKEN: 'tg_bot',
+  });
+  assert.equal(prodPartial.whatsapp, true);
+  assert.equal(prodPartial.telegram, true);
+  assert.equal(prodPartial.sms, false);
+  assert.equal(prodPartial.anyEnabled, true);
+  assert.equal(prodPartial.simulationMode, false);
+  assert.deepEqual(getActivePhoneChannels(prodPartial), ['whatsapp', 'telegram']);
+
+  // Verified channel auto-detection prefers matching active channel and falls back cleanly if inactive
+  assert.deepEqual(resolvePreferredPhoneChannel('telegram', prodPartial), {
+    selected: 'telegram',
+    matchedVerified: true,
+  });
+  assert.deepEqual(resolvePreferredPhoneChannel('sms', prodPartial), {
+    selected: 'whatsapp',
+    matchedVerified: false,
+  });
+
+  // Incomplete WhatsApp secret (missing phone number ID) stays disabled
+  const prodIncompleteWa = getPhoneChannelsConfig({
+    WHATSAPP_CLOUD_TOKEN: 'wa_tok_only',
+  });
+  assert.equal(prodIncompleteWa.whatsapp, false);
+  assert.equal(prodIncompleteWa.anyEnabled, false);
+
+  // Local preview simulation enables all 3 channels when secrets are empty
+  const localSim = getSocialConfigStatus({}, { allowLocalSimulation: true }).phoneChannels;
+  assert.equal(localSim.anyEnabled, true);
+  assert.equal(localSim.simulationMode, true);
+  assert.deepEqual(getActivePhoneChannels(localSim), ['whatsapp', 'telegram', 'sms']);
+  assert.deepEqual(resolvePreferredPhoneChannel('whatsapp', localSim), {
+    selected: 'whatsapp',
+    matchedVerified: true,
+  });
+});
+
+test('theme helper validates modes and resolves light, dark, and system preferences', () => {
+  assert.equal(isThemeMode('light'), true);
+  assert.equal(isThemeMode('dark'), true);
+  assert.equal(isThemeMode('system'), true);
+  assert.equal(isThemeMode('sepia'), false);
+
+  assert.equal(resolveTheme('light', true), 'light');
+  assert.equal(resolveTheme('dark', false), 'dark');
+  assert.equal(resolveTheme('system', true), 'dark');
+  assert.equal(resolveTheme('system', false), 'light');
 });

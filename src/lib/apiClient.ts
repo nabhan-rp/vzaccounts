@@ -5,13 +5,14 @@ import type {
   TwoFactorMethodType,
 } from './authCore';
 import type { Locale } from './i18n';
-import type { OAuthSocialProvider, SocialProvider } from './socialOAuth';
+import type { OAuthSocialProvider, PhoneChannelsConfig, SocialProvider } from './socialOAuth';
 
-export type { OAuthSocialProvider, SocialProvider };
+export type { OAuthSocialProvider, PhoneChannelsConfig, SocialProvider };
 
 export type SocialConfigResponse = Record<OAuthSocialProvider, boolean> & {
   legacyAuthUrl: string;
   legacyOAuthReady: boolean;
+  phoneChannels: PhoneChannelsConfig;
 };
 
 export interface PublicUser {
@@ -147,6 +148,10 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     PASSKEY_NOT_FOUND: 'Belum ada kunci sandi yang terdaftar untuk akun ini.',
     PHRASE_NOT_FOUND: 'Frasa 12 kata pemulihan tidak cocok dengan akun mana pun.',
     INVALID_PHONE: 'Masukkan nomor telepon yang valid (contoh: 08123456789).',
+    PHONE_NOT_FOUND: 'Nomor telepon ini belum terdaftar atau belum terverifikasi pada Akun VZ mana pun.',
+    CHANNEL_NOT_CONFIGURED: 'Kanal verifikasi ini belum diaktifkan. Pilih kanal aktif lain yang tersedia.',
+    PHONE_DELIVERY_FAILED: 'Kode verifikasi belum dapat dikirim melalui kanal ini. Coba kanal lain atau ulangi sebentar lagi.',
+    RESET_TOKEN_EXPIRED: 'Sesi penggantian kata sandi telah berakhir. Silakan verifikasi ulang kode OTP Anda.',
     NEED_ALTERNATIVE_SIGNIN: 'Pastikan email terverifikasi atau kunci sandi aktif sebelum menonaktifkan sandi.',
     SETUP_EXPIRED: 'Sesi pengaturan kedaluwarsa. Silakan ulangi proses pengaturan.',
     EMAIL_DELIVERY_FAILED: 'Email verifikasi belum dapat dikirim saat ini. Silakan coba lagi sebentar lagi.',
@@ -194,6 +199,10 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     PASSKEY_NOT_FOUND: 'No passkey is registered for this account yet.',
     PHRASE_NOT_FOUND: 'That 12-word recovery phrase did not match any account.',
     INVALID_PHONE: 'Enter a valid phone number (e.g. +628123456789).',
+    PHONE_NOT_FOUND: 'This phone number is not linked or verified on any VZ Account.',
+    CHANNEL_NOT_CONFIGURED: 'This verification channel is not currently active. Please choose another available channel.',
+    PHONE_DELIVERY_FAILED: 'Unable to send the verification code on this channel right now. Try another channel or retry shortly.',
+    RESET_TOKEN_EXPIRED: 'Your password reset session has expired. Please verify a new OTP code.',
     NEED_ALTERNATIVE_SIGNIN: 'Keep a verified email or passkey active before disabling password sign-in.',
     SETUP_EXPIRED: 'Setup session expired. Please start again.',
     EMAIL_DELIVERY_FAILED: 'Unable to send the verification email right now. Please try again shortly.',

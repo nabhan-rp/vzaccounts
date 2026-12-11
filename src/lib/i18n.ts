@@ -174,6 +174,11 @@ export interface Dictionary {
   useAnotherAccount: string;
   recoverTitle: string;
   recoverSubtitle: string;
+  recoverSubtitleWithPhone: string;
+  themeLabel: string;
+  themeLight: string;
+  themeDark: string;
+  themeSystem: string;
 }
 
 export const DICTIONARY: Record<Locale, Dictionary> = {
@@ -344,6 +349,11 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     useAnotherAccount: 'Gunakan akun lain',
     recoverTitle: 'Temukan akun Anda',
     recoverSubtitle: 'Masukkan email pemulihan atau 12 kata pemulihan Anda.',
+    recoverSubtitleWithPhone: 'Pulihkan menggunakan email, nomor telepon, atau 12 kata pemulihan Anda.',
+    themeLabel: 'Mode tampilan',
+    themeLight: 'Terang',
+    themeDark: 'Gelap',
+    themeSystem: 'Sistem',
   },
   en: {
     brandTitle: 'VZ Account',
@@ -512,5 +522,10 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     useAnotherAccount: 'Use another account',
     recoverTitle: 'Find your account',
     recoverSubtitle: 'Enter your recovery email or your 12-word recovery phrase.',
+    recoverSubtitleWithPhone: 'Recover using your email, phone number, or 12-word recovery phrase.',
+    themeLabel: 'Appearance',
+    themeLight: 'Light',
+    themeDark: 'Dark',
+    themeSystem: 'System',
   },
 };

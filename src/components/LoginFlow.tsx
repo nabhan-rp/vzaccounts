@@ -24,10 +24,10 @@ import {
 import { DICTIONARY, type Locale } from '../lib/i18n';
 import { AuthShell } from './AuthShell';
 import {
-  EXTENDED_SOCIAL_PROVIDERS,
   PRIMARY_SOCIAL_PROVIDERS,
   SOCIAL_PROVIDER_LABELS,
   SocialProviderIcon,
+  getVisibleExtendedSocialProviders,
 } from './SocialBrandIcons';
 import {
   AccountChip,
@@ -1231,7 +1231,7 @@ export function LoginFlow({
         </form>
       )}
 
-      {/* MORE SOCIAL PROVIDERS PICKER MODAL (Apple, Microsoft, TikTok, Amazon, Yahoo, LinkedIn, LINE, VK, Yandex) */}
+      {/* MORE SOCIAL PROVIDERS PICKER MODAL (X, GitHub, TikTok, Amazon, Yahoo, LinkedIn, LINE + secret-gated Apple/VK) */}
       <ModalDialog
         open={moreProvidersOpen}
         title={t.moreSocialModalTitle}
@@ -1239,8 +1239,8 @@ export function LoginFlow({
       >
         <div className="space-y-4">
           <p className="text-sm leading-relaxed text-[#444746]">{t.moreSocialModalSubtitle}</p>
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-            {EXTENDED_SOCIAL_PROVIDERS.map((provider) => {
+          <div className="flex flex-wrap justify-center gap-2.5">
+            {getVisibleExtendedSocialProviders(socialConfig).map((provider) => {
               const label = SOCIAL_PROVIDER_LABELS[provider];
               return (
                 <button
@@ -1249,7 +1249,7 @@ export function LoginFlow({
                   aria-label={t.continueWithProvider(label)}
                   onClick={() => handleOAuthProviderClick(provider)}
                   disabled={loading}
-                  className="flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#C4C7C5] bg-white px-3.5 py-2 text-sm font-medium text-[#1F1F1F] transition-colors hover:bg-[#F8FAFD] focus-visible:outline-2 focus-visible:outline-[#0B57D0]"
+                  className="flex min-h-[44px] w-[calc((100%-0.625rem)/2)] items-center justify-center gap-2 rounded-full border border-[#C4C7C5] bg-white px-3.5 py-2 text-sm font-medium text-[#1F1F1F] transition-colors hover:bg-[#F8FAFD] focus-visible:outline-2 focus-visible:outline-[#0B57D0] sm:w-[calc((100%-1.25rem)/3)]"
                 >
                   <SocialProviderIcon provider={provider} />
                   <span className="truncate">{label}</span>

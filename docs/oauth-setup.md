@@ -249,11 +249,13 @@ npx wrangler secret put VK_CLIENT_SECRET  # Opsional untuk PKCE public web app
 ## 13. Yandex ID (OAuth 2.0)
 
 1. Buka **[Yandex OAuth Console](https://oauth.yandex.com/)** → **Create app** → pilih **For authorization of users**.
-2. Pada **Data access**, tambahkan:
+2. Pada **Permissions for accessing user data (Basic)**, centang 3 izin berikut:
+   - `login:birthday` (*Access to date of birth* — otomatis mengisi tanggal lahir)
    - `login:email` (*Access to email address*)
-   - `login:info` (*Access to user avatar, first/last name, login*)
+   - `login:info` (*Access to username, first name and surname, gender* — otomatis mengisi nama, username, dan jenis kelamin)
 3. Pada **Redirect URI**, masukkan:
    - `https://accounts.vz.gay/api/auth/social/yandex/callback`
+   *(Pada **Suggest Hostname**, isi `https://accounts.vz.gay` tanpa wildcard `*`)*.
 4. Salin **ClientID** dan **Client secret**, lalu simpan:
 ```bash
 npx wrangler secret put YANDEX_CLIENT_ID

@@ -1621,7 +1621,10 @@ export default {
       });
     }
 
-    if (path === '/oauth/userinfo' && request.method === 'GET') {
+    if (
+      (path === '/oauth/userinfo' || path === '/api/auth/oauth2/userinfo') &&
+      request.method === 'GET'
+    ) {
       const token = readSessionToken(request);
       if (!token) return json({ error: 'invalid_token' }, 401);
       const tokenMetaRaw = await env.SESSION_KV.get(`oauth_at:${await sha256Hex(token)}`);

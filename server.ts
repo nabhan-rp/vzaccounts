@@ -1715,7 +1715,7 @@ async function createServer() {
     });
   });
 
-  app.get('/oauth/userinfo', (req, res) => {
+  app.get(['/oauth/userinfo', '/api/auth/oauth2/userinfo'], (req, res) => {
     const token = extractSessionToken(req);
     if (!token) return res.status(401).json({ error: 'invalid_token' });
     const record = oauthAccessTokens.get(sha256(token));

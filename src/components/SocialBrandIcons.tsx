@@ -1,23 +1,17 @@
-import type { OAuthSocialProvider } from '../lib/socialOAuth';
+import {
+  EXTENDED_SOCIAL_PROVIDERS,
+  PRIMARY_SOCIAL_PROVIDERS,
+  SECRET_GATED_SOCIAL_PROVIDERS,
+  getVisibleExtendedSocialProviders,
+  type OAuthSocialProvider,
+} from '../lib/socialOAuth';
 
-export const PRIMARY_SOCIAL_PROVIDERS: readonly OAuthSocialProvider[] = [
-  'google',
-  'apple',
-  'microsoft',
-  'facebook',
-] as const;
-
-export const EXTENDED_SOCIAL_PROVIDERS: readonly OAuthSocialProvider[] = [
-  'x',
-  'github',
-  'tiktok',
-  'amazon',
-  'yahoo',
-  'linkedin',
-  'line',
-  'vk',
-  'yandex',
-] as const;
+export {
+  EXTENDED_SOCIAL_PROVIDERS,
+  PRIMARY_SOCIAL_PROVIDERS,
+  SECRET_GATED_SOCIAL_PROVIDERS,
+  getVisibleExtendedSocialProviders,
+};
 
 export const SOCIAL_PROVIDER_LABELS: Record<OAuthSocialProvider, string> = {
   google: 'Google',

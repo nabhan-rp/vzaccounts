@@ -30,6 +30,42 @@ export const OAUTH_SOCIAL_PROVIDERS = [
 export type OAuthSocialProvider = (typeof OAUTH_SOCIAL_PROVIDERS)[number];
 export type SocialProvider = OAuthSocialProvider | 'auth0';
 
+export const PRIMARY_SOCIAL_PROVIDERS: readonly OAuthSocialProvider[] = [
+  'google',
+  'yandex',
+  'microsoft',
+  'facebook',
+] as const;
+
+export const EXTENDED_SOCIAL_PROVIDERS: readonly OAuthSocialProvider[] = [
+  'x',
+  'github',
+  'tiktok',
+  'amazon',
+  'yahoo',
+  'linkedin',
+  'line',
+  'apple',
+  'vk',
+] as const;
+
+/**
+ * Providers that remain hidden in the UI until their OAuth secrets are configured
+ * (e.g., paid Apple Developer Program or region-restricted VK ID).
+ */
+export const SECRET_GATED_SOCIAL_PROVIDERS: readonly OAuthSocialProvider[] = [
+  'apple',
+  'vk',
+] as const;
+
+export function getVisibleExtendedSocialProviders(
+  config: Partial<Record<OAuthSocialProvider, boolean>>
+): OAuthSocialProvider[] {
+  return EXTENDED_SOCIAL_PROVIDERS.filter(
+    (provider) => !SECRET_GATED_SOCIAL_PROVIDERS.includes(provider) || Boolean(config[provider])
+  );
+}
+
 export interface SocialEnvSource {
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
@@ -62,6 +98,7 @@ export interface SocialEnvSource {
   VK_CLIENT_SECRET?: string;
   YANDEX_CLIENT_ID?: string;
   YANDEX_CLIENT_SECRET?: string;
+  YANDEX_SCOPES?: string;
   AUTH0_ISSUER_URL?: string;
   AUTH0_CLIENT_ID?: string;
   VITE_AUTH0_CLIENT_ID?: string;
@@ -427,14 +464,19 @@ export function buildProviderAuthorizeUrl(
       authUrl.searchParams.set('device_id', params.deviceId);
       return authUrl.toString();
 
-    case 'yandex':
+    case 'yandex': {
       authUrl = new URL('https://oauth.yandex.com/authorize');
       authUrl.searchParams.set('client_id', creds.clientId);
       authUrl.searchParams.set('redirect_uri', params.redirectUri);
       authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('scope', 'login:email login:info');
+      const yandexScopes =
+        env.YANDEX_SCOPES && env.YANDEX_SCOPES.trim()
+          ? env.YANDEX_SCOPES.trim()
+          : 'login:email login:info login:birthday';
+      authUrl.searchParams.set('scope', yandexScopes);
       authUrl.searchParams.set('state', params.state);
       return authUrl.toString();
+    }
   }
 }
 
@@ -1221,11 +1263,15 @@ export async function exchangeProviderCodeForProfile(
           first_name?: string;
           last_name?: string;
           real_name?: string;
+          birthday?: string;
+          sex?: string | null;
         };
         if (!info.id || !info.default_email) {
           return { ok: false, error: 'SOCIAL_EMAIL_UNVERIFIED' };
         }
         const split = splitDisplayName(info.real_name || info.login);
+        const birthDate = parseSocialBirthdayToIso(info.birthday);
+        const gender = parseSocialGender(info.sex);
         return {
           ok: true,
           profile: {
@@ -1235,6 +1281,8 @@ export async function exchangeProviderCodeForProfile(
             firstName: info.first_name || split.firstName,
             lastName: info.last_name || split.lastName,
             preferredHandle: info.login || '',
+            ...(birthDate ? { birthDate } : {}),
+            ...(gender ? { gender } : {}),
           },
         };
       }

@@ -24,8 +24,10 @@ import {
 import { checkReservedUsername } from './reservedUsernames';
 import {
   OAUTH_SOCIAL_PROVIDERS,
+  PRIMARY_SOCIAL_PROVIDERS,
   buildProviderAuthorizeUrl,
   getSocialConfigStatus,
+  getVisibleExtendedSocialProviders,
   isAnySocialProvider,
   isOAuthSocialProvider,
   parseSocialBirthdayToIso,
@@ -255,6 +257,33 @@ test('PKCE S256 derivation & OAuth redirect URI exact matching', async () => {
   );
   assert.equal(myAccountOk.valid, true);
   assert.ok(myAccountOk.client?.allowedScopes.includes('vz.security'));
+
+  assert.equal(
+    validateOAuthRedirect('vzdesk', 'https://docs.vz.gay/auth/callback', VZ_ECOSYSTEM_OAUTH_CLIENTS)
+      .valid,
+    true
+  );
+  assert.equal(
+    validateOAuthRedirect(
+      'vzlibrary',
+      'https://books.vz.gay/auth/callback',
+      VZ_ECOSYSTEM_OAUTH_CLIENTS
+    ).valid,
+    true
+  );
+  assert.equal(
+    validateOAuthRedirect(
+      'vzfithealth',
+      'https://health.vz.gay/auth/callback',
+      VZ_ECOSYSTEM_OAUTH_CLIENTS
+    ).valid,
+    true
+  );
+  assert.equal(
+    validateOAuthRedirect('vzpay', 'https://pay.vz.gay/auth/callback', VZ_ECOSYSTEM_OAUTH_CLIENTS)
+      .valid,
+    true
+  );
 });
 
 test('phone number normalization converts Indonesian 08xx to +628xx', () => {
@@ -452,6 +481,64 @@ test('plug-and-play social OAuth engine detects config and builds authorize URLs
     new URL(ttWithProfileUrl!).searchParams.get('scope'),
     'user.info.basic,user.info.profile'
   );
+
+  // Verify Yandex requests birthday + info + email by default and supports custom override
+  const yandexDefaultUrl = buildProviderAuthorizeUrl('yandex', fullEnv, {
+    state: 'st_yx',
+    codeChallenge: 'cc_yx',
+    redirectUri: 'https://accounts.vz.gay/api/auth/social/yandex/callback',
+    deviceId: 'dev_yx',
+  });
+  assert.ok(yandexDefaultUrl);
+  assert.equal(
+    new URL(yandexDefaultUrl!).searchParams.get('scope'),
+    'login:email login:info login:birthday'
+  );
+  const yandexCustomUrl = buildProviderAuthorizeUrl(
+    'yandex',
+    { ...fullEnv, YANDEX_SCOPES: 'login:email login:info' },
+    {
+      state: 'st_yx2',
+      codeChallenge: 'cc_yx2',
+      redirectUri: 'https://accounts.vz.gay/api/auth/social/yandex/callback',
+      deviceId: 'dev_yx2',
+    }
+  );
+  assert.ok(yandexCustomUrl);
+  assert.equal(new URL(yandexCustomUrl!).searchParams.get('scope'), 'login:email login:info');
+
+  // Verify primary top-4 includes Yandex and secret-gated providers (Apple, VK) hide when unconfigured
+  assert.deepEqual([...PRIMARY_SOCIAL_PROVIDERS], ['google', 'yandex', 'microsoft', 'facebook']);
+  assert.deepEqual(getVisibleExtendedSocialProviders({ apple: false, vk: false }), [
+    'x',
+    'github',
+    'tiktok',
+    'amazon',
+    'yahoo',
+    'linkedin',
+    'line',
+  ]);
+  assert.deepEqual(getVisibleExtendedSocialProviders({ apple: true, vk: false }), [
+    'x',
+    'github',
+    'tiktok',
+    'amazon',
+    'yahoo',
+    'linkedin',
+    'line',
+    'apple',
+  ]);
+  assert.deepEqual(getVisibleExtendedSocialProviders({ apple: true, vk: true }), [
+    'x',
+    'github',
+    'tiktok',
+    'amazon',
+    'yahoo',
+    'linkedin',
+    'line',
+    'apple',
+    'vk',
+  ]);
 });
 
 test('OIDC client registration validator enforces strict ID, HTTPS redirect URI, and scope rules', () => {

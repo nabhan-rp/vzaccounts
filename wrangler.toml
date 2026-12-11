@@ -86,13 +86,13 @@ binding = "VZMAIL"
 service = "vzmail"
 
 # Uncomment VZDASHBOARD & VZPROFILE once those Workers are deployed to Cloudflare:
-# [[services]]
-# binding = "VZDASHBOARD"
-# service = "vzdashboard"
-#
-# [[services]]
-# binding = "VZPROFILE"
-# service = "vzprofile"
+ [[services]]
+ binding = "VZDASHBOARD"
+ service = "vzdashboard"
+
+ [[services]]
+ binding = "VZPROFILE"
+ service = "vzprofile"
 
 # 6. Production Secrets (configure via `npx wrangler secret put <KEY>`):
 #    See `/docs/oauth-setup.md` for full provider setup guides.

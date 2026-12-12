@@ -25,6 +25,7 @@ interface RegisterFlowProps {
   locale: Locale;
   onLocaleChange: (l: Locale) => void;
   accountType: AccountType;
+  targetServiceName?: string | null;
   onBackToLogin: () => void;
   onSuccess: (user: PublicUser) => void;
 }
@@ -35,6 +36,7 @@ export function RegisterFlow({
   locale,
   onLocaleChange,
   accountType,
+  targetServiceName = null,
   onBackToLogin,
   onSuccess,
 }: RegisterFlowProps) {
@@ -361,6 +363,16 @@ export function RegisterFlow({
       loading={loading}
       leftExtra={
         <p className="mt-4 text-xs text-[#444746]">
+          {targetServiceName && (
+            <>
+              <span className="font-medium text-[#0B57D0]">
+                {t.loginSubtitleWithApp(targetServiceName)}
+              </span>
+              <span aria-hidden="true" className="mx-1.5">
+                ·
+              </span>
+            </>
+          )}
           <span>{accountTypeBadge}</span>
           <span aria-hidden="true" className="mx-1.5">
             ·

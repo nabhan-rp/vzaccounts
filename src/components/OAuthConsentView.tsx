@@ -21,7 +21,8 @@ interface OAuthConsentViewProps {
   client: OAuthClientInfo;
   params: OAuthRequestParams;
   onSwitchAccount: () => void;
-  onCancelLocal: () => void;
+  onApproved?: () => void;
+  onCancelLocal: (alreadyApproved?: boolean) => void;
 }
 
 const SCOPE_LABELS: Record<Locale, Record<string, string>> = {
@@ -48,6 +49,7 @@ export function OAuthConsentView({
   client,
   params,
   onSwitchAccount,
+  onApproved,
   onCancelLocal,
 }: OAuthConsentViewProps) {
   const t = DICTIONARY[locale];
@@ -87,6 +89,8 @@ export function OAuthConsentView({
       onCancelLocal();
       return;
     }
+
+    onApproved?.();
 
     // In embedded preview, show clean confirmation with direct redirect link;
     // on production domain, navigate directly to the target VZ service.
@@ -141,13 +145,14 @@ export function OAuthConsentView({
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <a
                 href={redirectResult}
+                target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-full bg-[#0B57D0] px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-[#0842A0]"
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-full bg-[#0B57D0] px-5 py-2 text-sm font-medium text-white whitespace-nowrap transition-colors hover:bg-[#0842A0]"
               >
-                <span>{locale === 'id' ? `Buka ${client.name}` : `Open ${client.name}`}</span>
-                <ExternalLink className="h-4 w-4" />
+                <span>{t.openServiceBtn(client.name)}</span>
+                <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
               </a>
-              <TextButton onClick={onCancelLocal}>{t.back}</TextButton>
+              <TextButton onClick={() => onCancelLocal(true)}>{t.back}</TextButton>
             </div>
           </div>
         ) : (

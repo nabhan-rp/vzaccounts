@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, translateError, type PublicUser } from '../lib/apiClient';
 import { DICTIONARY, type Locale } from '../lib/i18n';
+import type { OriginServiceContext } from '../lib/oauthFlowContext';
 import { AuthShell } from './AuthShell';
 import { SecurityOptionsModal } from './SecurityOptionsModal';
 import { ErrorBanner, ModalDialog, PrimaryButton, TextButton } from './UiPrimitives';
@@ -17,6 +18,8 @@ interface AccountHubProps {
   locale: Locale;
   onLocaleChange: (l: Locale) => void;
   user: PublicUser;
+  originService?: OriginServiceContext | null;
+  onResumeConsent?: (() => void) | null;
   onUserUpdated: (user: PublicUser) => void;
   onSignOut: () => void;
 }
@@ -25,6 +28,8 @@ export function AccountHub({
   locale,
   onLocaleChange,
   user,
+  originService = null,
+  onResumeConsent = null,
   onUserUpdated,
   onSignOut,
 }: AccountHubProps) {
@@ -85,6 +90,34 @@ export function AccountHub({
     >
       <div className="space-y-4">
         <div className="divide-y divide-[#E0E2E0] border-y border-[#E0E2E0]">
+          {/* Optional 1-click resume if user stepped back from an active service consent prompt */}
+          {originService && onResumeConsent && (
+            <button
+              type="button"
+              onClick={onResumeConsent}
+              className="flex w-full items-center justify-between gap-4 py-4 text-left transition-colors hover:bg-[#F8FAFD]"
+            >
+              <div className="flex items-start gap-3.5">
+                <ArrowUpRight className="mt-0.5 h-5 w-5 shrink-0 text-[#0B57D0]" />
+                <div>
+                  <p className="text-sm font-medium text-[#1F1F1F]">
+                    {t.resumeServiceConsentBtn(originService.name)}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#444746]">
+                    <span>{t.resumeServiceConsentDesc(originService.name)}</span>
+                    <span aria-hidden="true" className="mx-1.5">
+                      ·
+                    </span>
+                    <span>{originService.domain}</span>
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-medium text-[#0B57D0] whitespace-nowrap shrink-0">
+                {t.continue}
+              </span>
+            </button>
+          )}
+
           {/* Sign-In Options & 2FA */}
           <button
             type="button"
@@ -206,14 +239,30 @@ export function AccountHub({
             <span>{t.signOutBtn}</span>
           </TextButton>
 
-          <a
-            href="https://www.vz.gay"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex min-h-[40px] items-center justify-center rounded-full bg-[#0B57D0] px-6 py-2 text-sm font-medium text-white whitespace-nowrap transition-colors hover:bg-[#0842A0]"
-          >
-            {t.openVzPortalBtn}
-          </a>
+          {originService ? (
+            <a
+              href={originService.launchUrl}
+              target={
+                typeof window !== 'undefined' && window.location.hostname === 'accounts.vz.gay'
+                  ? '_self'
+                  : '_blank'
+              }
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-full bg-[#0B57D0] px-6 py-2 text-sm font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#0842A0] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]"
+            >
+              <span>{t.openServiceBtn(originService.name)}</span>
+              <ArrowUpRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+            </a>
+          ) : (
+            <a
+              href="https://www.vz.gay"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[40px] items-center justify-center rounded-full bg-[#0B57D0] px-6 py-2 text-sm font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#0842A0] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]"
+            >
+              {t.openVzPortalBtn}
+            </a>
+          )}
         </div>
       </div>
 

@@ -44,6 +44,8 @@ interface LoginFlowProps {
   locale: Locale;
   onLocaleChange: (l: Locale) => void;
   oauthClient?: OAuthClientInfo | null;
+  targetServiceName?: string | null;
+  onBeforeExternalRedirect?: () => void;
   onStartRegister: (type: AccountType) => void;
   onAuthenticated: (user: PublicUser) => void;
 }
@@ -60,6 +62,8 @@ export function LoginFlow({
   locale,
   onLocaleChange,
   oauthClient,
+  targetServiceName,
+  onBeforeExternalRedirect,
   onStartRegister,
   onAuthenticated,
 }: LoginFlowProps) {
@@ -215,6 +219,7 @@ export function LoginFlow({
 
   async function handleLegacyAccountLogin() {
     setError('');
+    onBeforeExternalRedirect?.();
     try {
       await auth0LoginWithRedirect({
         authorizationParams: {
@@ -523,9 +528,10 @@ export function LoginFlow({
     ? (account.fullName?.[0] || account.username[0] || 'V').toUpperCase()
     : 'V';
 
+  const activeAppName = oauthClient?.name || targetServiceName || null;
   let title = t.loginTitle;
-  let subtitle = oauthClient
-    ? t.loginSubtitleWithApp(oauthClient.name)
+  let subtitle = activeAppName
+    ? t.loginSubtitleWithApp(activeAppName)
     : t.loginSubtitle;
 
   if (step === 'password' && account) {

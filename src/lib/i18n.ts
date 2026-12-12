@@ -153,6 +153,9 @@ export interface Dictionary {
   publicProfileBtn: string;
   openVzMailBtn: string;
   openVzPortalBtn: string;
+  openServiceBtn: (appName: string) => string;
+  resumeServiceConsentBtn: (appName: string) => string;
+  resumeServiceConsentDesc: (appName: string) => string;
   securityOptionsBtn: string;
   switchAccountBtn: string;
   signOutBtn: string;
@@ -326,6 +329,10 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     publicProfileBtn: 'Lihat Profil Publik',
     openVzMailBtn: 'Buka VZ Mail',
     openVzPortalBtn: 'Jelajahi Layanan VZ',
+    openServiceBtn: (appName) => `Buka ${appName}`,
+    resumeServiceConsentBtn: (appName) => `Lanjutkan masuk ke ${appName}`,
+    resumeServiceConsentDesc: (appName) =>
+      `Selesaikan persetujuan akses untuk kembali langsung ke ${appName}`,
     securityOptionsBtn: 'Opsi Masuk & Verifikasi 2 Langkah',
     switchAccountBtn: 'Ganti akun',
     signOutBtn: 'Keluar',
@@ -499,6 +506,10 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     publicProfileBtn: 'View Public Profile',
     openVzMailBtn: 'Open VZ Mail',
     openVzPortalBtn: 'Explore VZ Services',
+    openServiceBtn: (appName) => `Open ${appName}`,
+    resumeServiceConsentBtn: (appName) => `Continue signing in to ${appName}`,
+    resumeServiceConsentDesc: (appName) =>
+      `Finish approving access to return directly to ${appName}`,
     securityOptionsBtn: 'Sign-in Options & 2-Step Verification',
     switchAccountBtn: 'Switch account',
     signOutBtn: 'Sign out',

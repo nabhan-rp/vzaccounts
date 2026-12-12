@@ -47,6 +47,21 @@ import {
   type SocialEnvSource,
 } from './socialOAuth';
 import { isThemeMode, resolveTheme } from './theme';
+import {
+  OAUTH_CONTEXT_TTL_MS,
+  buildSafeServiceLaunchUrl,
+  clearOriginServiceContext,
+  clearPendingOAuthRequest,
+  createOriginServiceFromOAuthClient,
+  isAuth0CallbackSearch,
+  loadOriginServiceContext,
+  loadPendingOAuthRequest,
+  parseOAuthRequestFromSearch,
+  resolveOriginServiceFromHint,
+  saveOriginServiceContext,
+  savePendingOAuthRequest,
+  type StorageLike,
+} from './oauthFlowContext';
 
 test('username validation enforces rules and blocks vzbuilder/vzmail reserved & anti-abuse handles', () => {
   assert.equal(validateUsername('budi.santoso').valid, true);
@@ -847,6 +862,154 @@ test('connected apps serializer resolves first-party fallback metadata and sanit
   assert.equal(maliciousDomain.domain, 'www.vz.gay');
   assert.deepEqual(maliciousDomain.scopes, ['openid', 'profile', 'email']);
 });
+
+test('OAuth flow context persists across Auth0/social redirects, expires after TTL, and blocks unsafe URLs', () => {
+  const backing = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+  };
+
+  const now = 1_765_500_000_000;
+  const parsed = parseOAuthRequestFromSearch(
+    '?client_id=vzconvert&redirect_uri=https%3A%2F%2Fconvert.vz.gay%2Fauth%2Fcallback&scope=openid%20profile%20email&state=st_123'
+  );
+  assert.ok(parsed);
+  assert.equal(parsed?.clientId, 'vzconvert');
+  assert.equal(parsed?.redirectUri, 'https://convert.vz.gay/auth/callback');
+  assert.equal(parsed?.state, 'st_123');
+
+  // Reject javascript: or non-https non-localhost redirect URIs
+  assert.equal(
+    parseOAuthRequestFromSearch('?client_id=vzconvert&redirect_uri=javascript%3Aalert(1)'),
+    null
+  );
+  assert.equal(
+    parseOAuthRequestFromSearch('?client_id=vzconvert&redirect_uri=http%3A%2F%2Fconvert.vz.gay%2Fauth%2Fcallback'),
+    null
+  );
+
+  // Detect Auth0 redirect callback vs OIDC authorize request
+  assert.equal(isAuth0CallbackSearch('?code=abc123&state=auth0state'), true);
+  assert.equal(
+    isAuth0CallbackSearch('?client_id=vzconvert&redirect_uri=https%3A%2F%2Fconvert.vz.gay%2Fauth%2Fcallback'),
+    false
+  );
+
+  // Save & restore pending OAuth request across full-page redirect within 15-min TTL
+  savePendingOAuthRequest(parsed!, mockStorage, now);
+  const restored = loadPendingOAuthRequest(mockStorage, now + 5 * 60_000);
+  assert.deepEqual(restored, parsed);
+
+  // Expire cleanly after 15 minutes
+  const expired = loadPendingOAuthRequest(mockStorage, now + OAUTH_CONTEXT_TTL_MS + 1000);
+  assert.equal(expired, null);
+
+  // Re-save and clear explicitly on approval / full sign-out
+  savePendingOAuthRequest(parsed!, mockStorage, now);
+  clearPendingOAuthRequest(mockStorage);
+  assert.equal(loadPendingOAuthRequest(mockStorage, now + 1000), null);
+});
+
+test('origin service resolver maps VZ services accurately, strips callback paths, and keeps direct visits null', () => {
+  const backing = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+  };
+  const now = 1_765_500_000_000;
+
+  // 1. Direct visit to accounts.vz.gay -> null (AccountHub stays default www.vz.gay)
+  assert.equal(resolveOriginServiceFromHint({ search: '', referrer: '' }, now), null);
+  assert.equal(
+    resolveOriginServiceFromHint({ search: '', referrer: 'https://www.vz.gay/' }, now),
+    null
+  );
+  assert.equal(
+    resolveOriginServiceFromHint({ search: '', referrer: 'https://accounts.vz.gay/' }, now),
+    null
+  );
+  assert.equal(
+    resolveOriginServiceFromHint({ search: '?return_to=https://evil.example/phish', referrer: '' }, now),
+    null
+  );
+
+  // 2. Derived from validated OAuth client (VZ Convert callback strips /auth/callback -> https://convert.vz.gay)
+  const fromClient = createOriginServiceFromOAuthClient(
+    {
+      clientId: 'vzconvert',
+      name: 'VZ Convert',
+      domain: 'convert.vz.gay',
+      description: { id: 'Konversi berkas', en: 'File converter' },
+      firstParty: true,
+    },
+    'https://convert.vz.gay/auth/callback',
+    now
+  );
+  assert.equal(fromClient.name, 'VZ Convert');
+  assert.equal(fromClient.launchUrl, 'https://convert.vz.gay');
+
+  // 3. Subdomain alias under multi-domain client (links.vz.gay under vzmail -> VZ Links)
+  const fromLinksClient = createOriginServiceFromOAuthClient(
+    {
+      clientId: 'vzmail',
+      name: 'VZ Mail',
+      domain: 'mail.vz.gay',
+      description: { id: 'Mail & Links', en: 'Mail & Links' },
+      firstParty: true,
+    },
+    'https://links.vz.gay/auth/callback',
+    now
+  );
+  assert.equal(fromLinksClient.name, 'VZ Links');
+  assert.equal(fromLinksClient.domain, 'links.vz.gay');
+  assert.equal(fromLinksClient.launchUrl, 'https://links.vz.gay');
+
+  // 4. Lightweight ?service=vzconvert and trusted referrer
+  const fromQuery = resolveOriginServiceFromHint({ search: '?service=vzconvert' }, now);
+  assert.equal(fromQuery?.name, 'VZ Convert');
+  assert.equal(fromQuery?.launchUrl, 'https://convert.vz.gay');
+
+  const fromReferrer = resolveOriginServiceFromHint(
+    { search: '', referrer: 'https://convert.vz.gay/video-to-mp3' },
+    now
+  );
+  assert.equal(fromReferrer?.name, 'VZ Convert');
+  assert.equal(fromReferrer?.launchUrl, 'https://convert.vz.gay');
+
+  // 5. Safe launch URL blocks javascript: and external open redirects
+  assert.equal(
+    buildSafeServiceLaunchUrl('javascript:alert(1)', 'convert.vz.gay'),
+    'https://convert.vz.gay'
+  );
+  assert.equal(
+    buildSafeServiceLaunchUrl('https://evil.example/steal', 'convert.vz.gay'),
+    'https://convert.vz.gay'
+  );
+  assert.equal(
+    buildSafeServiceLaunchUrl('https://convert.vz.gay/tool?fmt=webp', 'convert.vz.gay'),
+    'https://convert.vz.gay/tool?fmt=webp'
+  );
+
+  // 6. Session storage round-trip and clear
+  saveOriginServiceContext(fromClient, mockStorage);
+  assert.equal(loadOriginServiceContext(mockStorage, now + 1000)?.name, 'VZ Convert');
+  assert.equal(loadOriginServiceContext(mockStorage, now + OAUTH_CONTEXT_TTL_MS + 1000), null);
+  saveOriginServiceContext(fromClient, mockStorage);
+  clearOriginServiceContext(mockStorage);
+  assert.equal(loadOriginServiceContext(mockStorage, now + 1000), null);
+});
+
 
 
 

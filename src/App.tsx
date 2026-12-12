@@ -9,6 +9,19 @@ import {
   type PublicUser,
 } from './lib/apiClient';
 import type { Locale } from './lib/i18n';
+import {
+  clearOriginServiceContext,
+  clearPendingOAuthRequest,
+  createOriginServiceFromOAuthClient,
+  isAuth0CallbackSearch,
+  loadOriginServiceContext,
+  loadPendingOAuthRequest,
+  parseOAuthRequestFromSearch,
+  resolveOriginServiceFromHint,
+  saveOriginServiceContext,
+  savePendingOAuthRequest,
+  type OriginServiceContext,
+} from './lib/oauthFlowContext';
 import { AccountHub } from './components/AccountHub';
 import { LoginFlow } from './components/LoginFlow';
 import { OAuthConsentView, type OAuthRequestParams } from './components/OAuthConsentView';
@@ -16,21 +29,6 @@ import { RegisterFlow } from './components/RegisterFlow';
 import { ThemeProvider } from './lib/ThemeContext';
 
 type AppView = 'login' | 'register';
-
-function parseOAuthParams(): OAuthRequestParams | null {
-  const qs = new URLSearchParams(window.location.search);
-  const clientId = qs.get('client_id');
-  const redirectUri = qs.get('redirect_uri');
-  if (!clientId || !redirectUri) return null;
-  return {
-    clientId,
-    redirectUri,
-    scope: qs.get('scope') || 'openid profile email',
-    state: qs.get('state') || '',
-    codeChallenge: qs.get('code_challenge') || '',
-    nonce: qs.get('nonce') || '',
-  };
-}
 
 export default function App() {
   return (
@@ -43,6 +41,7 @@ export default function App() {
 function AppContent() {
   const {
     isAuthenticated: isAuth0Authenticated,
+    isLoading: isAuth0Loading,
     user: auth0User,
     getAccessTokenSilently,
     logout: auth0Logout,
@@ -61,10 +60,40 @@ function AppContent() {
   const [accountType, setAccountType] = useState<AccountType>('personal');
   const [user, setUser] = useState<PublicUser | null>(null);
   const [bootLoading, setBootLoading] = useState(true);
+  const [auth0Bridging, setAuth0Bridging] = useState(false);
 
-  const initialOAuthParams = useMemo(() => parseOAuthParams(), []);
+  const isAuth0Callback = useMemo(() => isAuth0CallbackSearch(window.location.search), []);
+
+  const initialOAuthParams = useMemo(() => {
+    const fromUrl = parseOAuthRequestFromSearch(window.location.search);
+    if (fromUrl) {
+      savePendingOAuthRequest(fromUrl);
+      return fromUrl;
+    }
+    return loadPendingOAuthRequest();
+  }, []);
+
+  const initialOriginService = useMemo(() => {
+    const fromHint = resolveOriginServiceFromHint({
+      search: window.location.search,
+      referrer: typeof document !== 'undefined' ? document.referrer : '',
+    });
+    if (fromHint) {
+      saveOriginServiceContext(fromHint);
+      return fromHint;
+    }
+    return loadOriginServiceContext();
+  }, []);
+
   const [oauthParams, setOAuthParams] = useState<OAuthRequestParams | null>(initialOAuthParams);
   const [oauthClient, setOAuthClient] = useState<OAuthClientInfo | null>(null);
+  const [originService, setOriginService] = useState<OriginServiceContext | null>(
+    initialOriginService
+  );
+  const [suspendedOAuth, setSuspendedOAuth] = useState<{
+    params: OAuthRequestParams;
+    client: OAuthClientInfo;
+  } | null>(null);
 
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -88,6 +117,17 @@ function AppContent() {
         );
         if (active && clientRes.ok && clientRes.data.client) {
           setOAuthClient(clientRes.data.client);
+          const derived = createOriginServiceFromOAuthClient(
+            clientRes.data.client,
+            initialOAuthParams.redirectUri
+          );
+          setOriginService(derived);
+          saveOriginServiceContext(derived);
+        } else if (active) {
+          // Prune invalid or expired client request so it cannot trap the user
+          setOAuthParams(null);
+          setOAuthClient(null);
+          clearPendingOAuthRequest();
         }
       }
 
@@ -104,6 +144,7 @@ function AppContent() {
       return;
     }
     auth0BridgeAttemptedRef.current = true;
+    setAuth0Bridging(true);
     let active = true;
     (async () => {
       try {
@@ -124,6 +165,8 @@ function AppContent() {
         }
       } catch {
         // Keep the user cleanly on the VZ login screen if silent token retrieval fails
+      } finally {
+        if (active) setAuth0Bridging(false);
       }
     })();
     return () => {
@@ -131,7 +174,27 @@ function AppContent() {
     };
   }, [bootLoading, user, isAuth0Authenticated, auth0User, getAccessTokenSilently]);
 
-  async function handleSignOut() {
+  function flushContextBeforeExternalRedirect() {
+    if (oauthParams) {
+      savePendingOAuthRequest(oauthParams);
+    }
+    if (originService) {
+      saveOriginServiceContext(originService);
+    }
+  }
+
+  async function handleSignOut(options: { preserveOAuthContext?: boolean } = {}) {
+    const preserve = Boolean(options.preserveOAuthContext);
+    if (preserve) {
+      flushContextBeforeExternalRedirect();
+    } else {
+      clearPendingOAuthRequest();
+      clearOriginServiceContext();
+      setOAuthParams(null);
+      setOAuthClient(null);
+      setOriginService(null);
+      setSuspendedOAuth(null);
+    }
     await apiRequest('/api/auth/logout', { method: 'POST' });
     clearSessionToken();
     setUser(null);
@@ -142,7 +205,7 @@ function AppContent() {
     }
   }
 
-  if (bootLoading) {
+  if (bootLoading || (isAuth0Callback && isAuth0Loading) || auth0Bridging) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F0F4F9] p-6">
         <div
@@ -153,7 +216,9 @@ function AppContent() {
     );
   }
 
-  // Signed in + active valid OAuth request -> Consent screen
+  const targetServiceName = oauthClient?.name || originService?.name || null;
+
+  // Signed in + active valid OAuth request -> Consent screen directly (no Account Hub transit)
   if (user && oauthParams && oauthClient) {
     return (
       <OAuthConsentView
@@ -162,8 +227,17 @@ function AppContent() {
         user={user}
         client={oauthClient}
         params={oauthParams}
-        onSwitchAccount={handleSignOut}
-        onCancelLocal={() => {
+        onSwitchAccount={() => handleSignOut({ preserveOAuthContext: true })}
+        onApproved={() => {
+          clearPendingOAuthRequest();
+          setSuspendedOAuth(null);
+        }}
+        onCancelLocal={(alreadyApproved) => {
+          const derived = createOriginServiceFromOAuthClient(oauthClient, oauthParams.redirectUri);
+          setOriginService(derived);
+          saveOriginServiceContext(derived);
+          setSuspendedOAuth(alreadyApproved ? null : { params: oauthParams, client: oauthClient });
+          clearPendingOAuthRequest();
           setOAuthParams(null);
           setOAuthClient(null);
           window.history.replaceState({}, '', '/');
@@ -172,15 +246,25 @@ function AppContent() {
     );
   }
 
-  // Signed in directly at accounts.vz.gay -> Consumer Account Hub
+  // Signed in -> Consumer Account Hub (with dynamic "Buka <Service>" CTA if originated from a VZ service)
   if (user) {
     return (
       <AccountHub
         locale={locale}
         onLocaleChange={setLocale}
         user={user}
+        originService={originService}
+        onResumeConsent={
+          suspendedOAuth
+            ? () => {
+                savePendingOAuthRequest(suspendedOAuth.params);
+                setOAuthParams(suspendedOAuth.params);
+                setOAuthClient(suspendedOAuth.client);
+              }
+            : null
+        }
         onUserUpdated={setUser}
-        onSignOut={handleSignOut}
+        onSignOut={() => handleSignOut({ preserveOAuthContext: false })}
       />
     );
   }
@@ -192,6 +276,7 @@ function AppContent() {
         locale={locale}
         onLocaleChange={setLocale}
         accountType={accountType}
+        targetServiceName={targetServiceName}
         onBackToLogin={() => setView('login')}
         onSuccess={(createdUser) => {
           setUser(createdUser);
@@ -207,6 +292,8 @@ function AppContent() {
       locale={locale}
       onLocaleChange={setLocale}
       oauthClient={oauthClient}
+      targetServiceName={targetServiceName}
+      onBeforeExternalRedirect={flushContextBeforeExternalRedirect}
       onStartRegister={(type) => {
         setAccountType(type);
         setView('register');

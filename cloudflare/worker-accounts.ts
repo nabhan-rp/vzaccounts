@@ -26,15 +26,20 @@ import {
   PROTECTED_CORE_OAUTH_CLIENT_IDS,
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
   base64UrlEncode,
+  buildOidcCorsHeaders,
   buildTotpOtpauthUri,
   constantTimeEqualString,
   evaluateLogin2faPolicy,
   evaluateOneTimeUsernameClaim,
   evaluatePasswordStrength,
+  extractOriginFromUri,
   generateBase32Secret,
   generateRecoveryPhrase,
+  isTrustedOidcOrigin,
   isValidExternalEmail,
   normalizeRecoveryPhrase,
+  parseOidcPrivateJwk,
+  resolveSafePostLogoutRedirect,
   sanitizeUsername,
   validateBirthDate,
   validateOAuthClientRegistration,
@@ -651,29 +656,114 @@ async function notifyVzMailProvision(env: Env, username: string): Promise<void> 
 
 type PublicJwkWithKid = JsonWebKey & { kid?: string };
 
+const OIDC_FALLBACK_JWK_KV_KEY = 'oidc_fallback_jwk:v1';
+
+async function importEcP256SigningKey(
+  jwk: JsonWebKey,
+  kid = 'vzaccounts-es256-1'
+): Promise<{ privateKey: CryptoKey; publicJwk: PublicJwkWithKid }> {
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign']
+  );
+  const { d: _d, key_ops: _ops, ext: _ext, ...pub } = jwk;
+  return {
+    privateKey,
+    publicJwk: { ...pub, use: 'sig', alg: 'ES256', kid },
+  };
+}
+
 async function loadSigningKey(env: Env): Promise<{ privateKey: CryptoKey; publicJwk: PublicJwkWithKid }> {
-  if (env.OIDC_PRIVATE_JWK) {
-    const parsed = JSON.parse(env.OIDC_PRIVATE_JWK) as JsonWebKey;
-    const privateKey = await crypto.subtle.importKey(
-      'jwk',
-      parsed,
-      { name: 'ECDSA', namedCurve: 'P-256' },
-      false,
-      ['sign']
-    );
-    const { d: _d, ...pub } = parsed;
-    return { privateKey, publicJwk: { ...pub, use: 'sig', alg: 'ES256', kid: 'vzaccounts-es256-1' } };
+  const envJwk = parseOidcPrivateJwk(env.OIDC_PRIVATE_JWK);
+  if (envJwk) {
+    try {
+      return await importEcP256SigningKey(envJwk, 'vzaccounts-es256-1');
+    } catch {
+      // Fall through to KV-backed stable fallback key instead of throwing Error 1101
+    }
   }
+
+  try {
+    const storedRaw = await env.SESSION_KV.get(OIDC_FALLBACK_JWK_KV_KEY);
+    const storedJwk = parseOidcPrivateJwk(storedRaw ?? undefined);
+    if (storedJwk) {
+      return await importEcP256SigningKey(storedJwk, 'vzaccounts-es256-kv1');
+    }
+  } catch {
+    // Proceed to generate a fresh stable key
+  }
+
   const generated = (await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },
     true,
     ['sign', 'verify']
   )) as CryptoKeyPair;
+  const privateJwk = (await crypto.subtle.exportKey('jwk', generated.privateKey)) as JsonWebKey;
   const publicJwk = (await crypto.subtle.exportKey('jwk', generated.publicKey)) as JsonWebKey;
+  try {
+    await env.SESSION_KV.put(OIDC_FALLBACK_JWK_KV_KEY, JSON.stringify(privateJwk));
+  } catch {
+    // Non-fatal if KV write is unavailable
+  }
   return {
     privateKey: generated.privateKey,
-    publicJwk: { ...publicJwk, use: 'sig', alg: 'ES256', kid: 'vzaccounts-es256-1' },
+    publicJwk: { ...publicJwk, use: 'sig', alg: 'ES256', kid: 'vzaccounts-es256-kv1' },
   };
+}
+
+async function loadRegisteredOAuthOrigins(env: Env): Promise<Set<string>> {
+  const origins = new Set<string>();
+  for (const client of VZ_ECOSYSTEM_OAUTH_CLIENTS) {
+    for (const uri of client.redirectUris) {
+      const origin = extractOriginFromUri(uri);
+      if (origin) origins.add(origin);
+    }
+  }
+  try {
+    const rows = await env.AUTH_DB.prepare(
+      `SELECT redirect_uris_json FROM oauth_clients LIMIT 500`
+    ).all<{ redirect_uris_json: string }>();
+    for (const row of rows.results ?? []) {
+      try {
+        const parsed = JSON.parse(row.redirect_uris_json);
+        if (Array.isArray(parsed)) {
+          for (const uri of parsed) {
+            if (typeof uri === 'string') {
+              const origin = extractOriginFromUri(uri);
+              if (origin) origins.add(origin);
+            }
+          }
+        }
+      } catch {
+        // Skip malformed row
+      }
+    }
+  } catch {
+    // Static registry origins remain available
+  }
+  return origins;
+}
+
+async function resolveWorkerOidcCors(
+  request: Request,
+  env: Env,
+  publicMetadata = false
+): Promise<Record<string, string>> {
+  const origin = request.headers.get('Origin');
+  if (publicMetadata) {
+    return buildOidcCorsHeaders({ origin, publicMetadata: true });
+  }
+  if (!origin) {
+    return { Vary: 'Origin' };
+  }
+  if (isTrustedOidcOrigin(origin)) {
+    return buildOidcCorsHeaders({ origin });
+  }
+  const registeredOrigins = await loadRegisteredOAuthOrigins(env);
+  return buildOidcCorsHeaders({ origin, extraAllowedOrigins: registeredOrigins });
 }
 
 async function signJwtEs256(env: Env, payload: Record<string, unknown>): Promise<string> {
@@ -1015,45 +1105,80 @@ export default {
     const clientIp = request.headers.get('CF-Connecting-IP');
 
     // ------------------------------------------------------------------------
+    // 0. CORS Preflight (OPTIONS) for OIDC Discovery, JWKS, Token & UserInfo
+    // ------------------------------------------------------------------------
+    if (request.method === 'OPTIONS') {
+      if (path === '/.well-known/openid-configuration' || path === '/.well-known/jwks.json') {
+        const corsHeaders = await resolveWorkerOidcCors(request, env, true);
+        return new Response(null, {
+          status: 204,
+          headers: { ...SECURITY_HEADERS, ...corsHeaders },
+        });
+      }
+      if (
+        path === '/oauth/token' ||
+        path === '/oauth/userinfo' ||
+        path === '/api/auth/oauth2/userinfo' ||
+        path === '/oauth/revoke' ||
+        path === '/oauth/logout'
+      ) {
+        const corsHeaders = await resolveWorkerOidcCors(request, env, false);
+        return new Response(null, {
+          status: 204,
+          headers: { ...SECURITY_HEADERS, ...corsHeaders },
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
     // 1. OIDC Discovery & JWKS (Standards-compliant for 37+ VZ Services)
     // ------------------------------------------------------------------------
     if (path === '/.well-known/openid-configuration' && request.method === 'GET') {
-      return json({
-        issuer,
-        authorization_endpoint: `${issuer}/oauth/authorize`,
-        token_endpoint: `${issuer}/oauth/token`,
-        userinfo_endpoint: `${issuer}/oauth/userinfo`,
-        revocation_endpoint: `${issuer}/oauth/revoke`,
-        end_session_endpoint: `${issuer}/oauth/logout`,
-        jwks_uri: `${issuer}/.well-known/jwks.json`,
-        response_types_supported: ['code'],
-        grant_types_supported: ['authorization_code', 'refresh_token'],
-        subject_types_supported: ['public'],
-        id_token_signing_alg_values_supported: ['ES256'],
-        scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
-        token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
-        code_challenge_methods_supported: ['S256'],
-        claims_supported: [
-          'sub',
-          'preferred_username',
-          'name',
-          'given_name',
-          'middle_name',
-          'family_name',
-          'email',
-          'email_verified',
-          'vz_mail',
-          'vz_mail_activated',
-          'one_time_username_eligible',
-          'birthdate',
-          'gender',
-        ],
-      });
+      const corsHeaders = await resolveWorkerOidcCors(request, env, true);
+      return json(
+        {
+          issuer,
+          authorization_endpoint: `${issuer}/oauth/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+          userinfo_endpoint: `${issuer}/oauth/userinfo`,
+          revocation_endpoint: `${issuer}/oauth/revoke`,
+          end_session_endpoint: `${issuer}/oauth/logout`,
+          jwks_uri: `${issuer}/.well-known/jwks.json`,
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
+          subject_types_supported: ['public'],
+          id_token_signing_alg_values_supported: ['ES256'],
+          scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
+          token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+          code_challenge_methods_supported: ['S256'],
+          claims_supported: [
+            'sub',
+            'preferred_username',
+            'name',
+            'given_name',
+            'middle_name',
+            'family_name',
+            'email',
+            'email_verified',
+            'vz_mail',
+            'vz_mail_activated',
+            'one_time_username_eligible',
+            'birthdate',
+            'gender',
+          ],
+        },
+        200,
+        corsHeaders
+      );
     }
 
     if (path === '/.well-known/jwks.json' && request.method === 'GET') {
+      const corsHeaders = await resolveWorkerOidcCors(request, env, true);
       const { publicJwk } = await loadSigningKey(env);
-      return json({ keys: [publicJwk] }, 200, { 'Cache-Control': 'public, max-age=300' });
+      return json({ keys: [publicJwk] }, 200, {
+        'Cache-Control': 'public, max-age=300',
+        ...corsHeaders,
+      });
     }
 
     // ------------------------------------------------------------------------
@@ -1595,16 +1720,27 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 3. OAuth 2.1 Token & UserInfo Endpoints
+    // 3. OAuth 2.1 Token, UserInfo, Revocation & End-Session Endpoints
     // ------------------------------------------------------------------------
     if (path === '/oauth/token' && request.method === 'POST') {
-      const contentType = request.headers.get('Content-Type') ?? '';
-      const params = contentType.includes('application/json')
-        ? ((await request.json()) as Record<string, string>)
-        : Object.fromEntries(new URLSearchParams(await request.text()).entries());
+      const corsHeaders = await resolveWorkerOidcCors(request, env, false);
+      const contentType = (request.headers.get('Content-Type') ?? '').toLowerCase();
+      let params: Record<string, string> = {};
+      try {
+        if (contentType.includes('application/json')) {
+          const parsed = (await request.json()) as Record<string, unknown>;
+          for (const [k, v] of Object.entries(parsed ?? {})) {
+            if (typeof v === 'string') params[k] = v;
+          }
+        } else {
+          params = Object.fromEntries(new URLSearchParams(await request.text()).entries());
+        }
+      } catch {
+        return json({ error: 'invalid_request' }, 400, corsHeaders);
+      }
 
       if (params.grant_type !== 'authorization_code') {
-        return json({ error: 'unsupported_grant_type' }, 400);
+        return json({ error: 'unsupported_grant_type' }, 400, corsHeaders);
       }
       const code = params.code;
       const { clientId, clientSecret } = extractTokenClientCredentials(request, params);
@@ -1612,26 +1748,26 @@ export default {
       const codeVerifier = params.code_verifier;
 
       if (!code || !clientId || !redirectUri) {
-        return json({ error: 'invalid_request' }, 400);
+        return json({ error: 'invalid_request' }, 400, corsHeaders);
       }
 
       const registeredClient = await loadOAuthClientById(env, clientId);
       if (!registeredClient) {
-        return json({ error: 'invalid_client' }, 401);
+        return json({ error: 'invalid_client' }, 401, corsHeaders);
       }
       if (registeredClient.clientSecretHash) {
         if (!clientSecret) {
-          return json({ error: 'invalid_client' }, 401);
+          return json({ error: 'invalid_client' }, 401, corsHeaders);
         }
         const providedHash = await sha256Hex(clientSecret);
         if (!constantTimeEqualString(providedHash, registeredClient.clientSecretHash.toLowerCase())) {
-          return json({ error: 'invalid_client' }, 401);
+          return json({ error: 'invalid_client' }, 401, corsHeaders);
         }
       }
 
       const storedRaw = await env.SESSION_KV.get(`oauth_code:${code}`);
       if (!storedRaw) {
-        return json({ error: 'invalid_grant' }, 400);
+        return json({ error: 'invalid_grant' }, 400, corsHeaders);
       }
       // Single-use authorization code
       await env.SESSION_KV.delete(`oauth_code:${code}`);
@@ -1646,16 +1782,24 @@ export default {
       };
 
       if (authCode.clientId !== clientId || authCode.redirectUri !== redirectUri) {
-        return json({ error: 'invalid_grant' }, 400);
+        return json({ error: 'invalid_grant' }, 400, corsHeaders);
       }
 
       if (authCode.codeChallenge) {
         const pkceOk = await verifyPkceS256(codeVerifier || '', authCode.codeChallenge);
         if (!pkceOk) {
-          return json({ error: 'invalid_grant', error_description: 'PKCE verification failed' }, 400);
+          return json(
+            { error: 'invalid_grant', error_description: 'PKCE verification failed' },
+            400,
+            corsHeaders
+          );
         }
       } else if (!registeredClient.clientSecretHash) {
-        return json({ error: 'invalid_grant', error_description: 'PKCE or client secret required' }, 400);
+        return json(
+          { error: 'invalid_grant', error_description: 'PKCE or client secret required' },
+          400,
+          corsHeaders
+        );
       }
 
       const user = await env.AUTH_DB.prepare(
@@ -1667,7 +1811,7 @@ export default {
         .bind(authCode.userId)
         .first<Record<string, string | number | null>>();
 
-      if (!user) return json({ error: 'invalid_grant' }, 400);
+      if (!user) return json({ error: 'invalid_grant' }, 400, corsHeaders);
 
       const now = Math.floor(Date.now() / 1000);
       const fullName = [user.first_name, user.middle_name, user.last_name]
@@ -1708,23 +1852,42 @@ export default {
         { expirationTtl: 3600 }
       );
 
-      return json({
-        token_type: 'Bearer',
-        expires_in: 3600,
-        access_token: accessToken,
-        id_token: idToken,
-        scope: authCode.scope,
-      });
+      return json(
+        {
+          token_type: 'Bearer',
+          expires_in: 3600,
+          access_token: accessToken,
+          id_token: idToken,
+          scope: authCode.scope,
+        },
+        200,
+        corsHeaders
+      );
     }
 
     if (
       (path === '/oauth/userinfo' || path === '/api/auth/oauth2/userinfo') &&
-      request.method === 'GET'
+      (request.method === 'GET' || request.method === 'POST')
     ) {
-      const token = readSessionToken(request);
-      if (!token) return json({ error: 'invalid_token' }, 401);
+      const corsHeaders = await resolveWorkerOidcCors(request, env, false);
+      let token = readSessionToken(request);
+      if (!token && request.method === 'POST') {
+        try {
+          const ct = (request.headers.get('Content-Type') ?? '').toLowerCase();
+          if (ct.includes('application/x-www-form-urlencoded')) {
+            const form = new URLSearchParams(await request.text());
+            token = form.get('access_token')?.trim() || null;
+          } else if (ct.includes('application/json')) {
+            const parsed = (await request.json()) as { access_token?: string };
+            token = typeof parsed.access_token === 'string' ? parsed.access_token.trim() : null;
+          }
+        } catch {
+          token = null;
+        }
+      }
+      if (!token) return json({ error: 'invalid_token' }, 401, corsHeaders);
       const tokenMetaRaw = await env.SESSION_KV.get(`oauth_at:${await sha256Hex(token)}`);
-      if (!tokenMetaRaw) return json({ error: 'invalid_token' }, 401);
+      if (!tokenMetaRaw) return json({ error: 'invalid_token' }, 401, corsHeaders);
       const { userId } = JSON.parse(tokenMetaRaw) as { userId: string };
       const user = await env.AUTH_DB.prepare(
         `SELECT id, username, vz_mail, vz_mail_activated, one_time_username_eligible,
@@ -1734,21 +1897,82 @@ export default {
       )
         .bind(userId)
         .first<Record<string, string | number | null>>();
-      if (!user) return json({ error: 'invalid_token' }, 401);
-      return json({
-        sub: user.id,
-        preferred_username: user.username,
-        name: [user.first_name, user.middle_name, user.last_name].filter(Boolean).join(' '),
-        given_name: user.first_name,
-        middle_name: user.middle_name || undefined,
-        family_name: user.last_name || undefined,
-        email: user.primary_email,
-        email_verified: Boolean(user.primary_email_verified),
-        vz_mail: user.vz_mail,
-        vz_mail_activated: Boolean(user.vz_mail_activated),
-        one_time_username_eligible: Boolean(user.one_time_username_eligible),
-        birthdate: user.birth_date,
-        gender: user.gender,
+      if (!user) return json({ error: 'invalid_token' }, 401, corsHeaders);
+      return json(
+        {
+          sub: user.id,
+          preferred_username: user.username,
+          name: [user.first_name, user.middle_name, user.last_name].filter(Boolean).join(' '),
+          given_name: user.first_name,
+          middle_name: user.middle_name || undefined,
+          family_name: user.last_name || undefined,
+          email: user.primary_email,
+          email_verified: Boolean(user.primary_email_verified),
+          vz_mail: user.vz_mail,
+          vz_mail_activated: Boolean(user.vz_mail_activated),
+          one_time_username_eligible: Boolean(user.one_time_username_eligible),
+          birthdate: user.birth_date,
+          gender: user.gender,
+        },
+        200,
+        corsHeaders
+      );
+    }
+
+    if (path === '/oauth/revoke' && request.method === 'POST') {
+      const corsHeaders = await resolveWorkerOidcCors(request, env, false);
+      let tokenToRevoke = '';
+      try {
+        const ct = (request.headers.get('Content-Type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const parsed = (await request.json()) as { token?: string };
+          tokenToRevoke = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+        } else {
+          const form = new URLSearchParams(await request.text());
+          tokenToRevoke = form.get('token')?.trim() ?? '';
+        }
+      } catch {
+        return json({ error: 'invalid_request' }, 400, corsHeaders);
+      }
+      if (tokenToRevoke) {
+        await env.SESSION_KV.delete(`oauth_at:${await sha256Hex(tokenToRevoke)}`);
+      }
+      return json({ ok: true }, 200, corsHeaders);
+    }
+
+    if (path === '/oauth/logout' && (request.method === 'GET' || request.method === 'POST')) {
+      const token = readSessionToken(request);
+      if (token) {
+        await env.SESSION_KV.delete(`sess:${await sha256Hex(token)}`);
+      }
+      let rawRedirect = url.searchParams.get('post_logout_redirect_uri');
+      if (!rawRedirect && request.method === 'POST') {
+        try {
+          const ct = (request.headers.get('Content-Type') ?? '').toLowerCase();
+          if (ct.includes('application/json')) {
+            const parsed = (await request.json()) as { post_logout_redirect_uri?: string };
+            rawRedirect = parsed.post_logout_redirect_uri ?? null;
+          } else {
+            const form = new URLSearchParams(await request.text());
+            rawRedirect = form.get('post_logout_redirect_uri');
+          }
+        } catch {
+          rawRedirect = null;
+        }
+      }
+      const extraOrigins =
+        rawRedirect && !isTrustedOidcOrigin(extractOriginFromUri(rawRedirect))
+          ? await loadRegisteredOAuthOrigins(env)
+          : undefined;
+      const safeTarget = resolveSafePostLogoutRedirect(rawRedirect, issuer, extraOrigins);
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: safeTarget,
+          'Set-Cookie': 'vz_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0',
+          'Cache-Control': 'no-store',
+          ...SECURITY_HEADERS,
+        },
       });
     }
 

@@ -8,16 +8,19 @@ import {
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
   VZ_MAIL_DOMAIN,
   base64UrlEncode,
+  buildOidcCorsHeaders,
   buildTotpOtpauthUri,
   constantTimeEqualString,
   evaluateLogin2faPolicy,
   evaluatePasswordStrength,
+  extractOriginFromUri,
   generateBase32Secret,
   generateRecoveryPhrase,
   generateTotpCode,
   generateUsernameSuggestions,
   isValidExternalEmail,
   normalizeRecoveryPhrase,
+  resolveSafePostLogoutRedirect,
   sanitizeUsername,
   validateBirthDate,
   validateOAuthClientRegistration,
@@ -546,9 +549,47 @@ async function createServer() {
   });
 
   // ==========================================================================
-  // OIDC Discovery & JWKS
+  // OIDC CORS Helper, Discovery & JWKS
   // ==========================================================================
+  function getRegisteredOAuthOriginsLocal(): Set<string> {
+    const origins = new Set<string>();
+    for (const client of oauthClientsStore.values()) {
+      for (const uri of client.redirectUris) {
+        const origin = extractOriginFromUri(uri);
+        if (origin) origins.add(origin);
+      }
+    }
+    return origins;
+  }
+
+  function applyOidcCors(req: Request, res: Response, publicMetadata = false): void {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : null;
+    const headers = buildOidcCorsHeaders({
+      origin,
+      publicMetadata,
+      extraAllowedOrigins: publicMetadata ? undefined : getRegisteredOAuthOriginsLocal(),
+      allowLocalhost: !IS_PROD,
+    });
+    for (const [k, v] of Object.entries(headers)) {
+      res.setHeader(k, v);
+    }
+  }
+
+  app.options(['/.well-known/openid-configuration', '/.well-known/jwks.json'], (req, res) => {
+    applyOidcCors(req, res, true);
+    res.status(204).end();
+  });
+
+  app.options(
+    ['/oauth/token', '/oauth/userinfo', '/api/auth/oauth2/userinfo', '/oauth/revoke', '/oauth/logout'],
+    (req, res) => {
+      applyOidcCors(req, res, false);
+      res.status(204).end();
+    }
+  );
+
   app.get('/.well-known/openid-configuration', (req, res) => {
+    applyOidcCors(req, res, true);
     const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol;
     const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
     const issuer = process.env.APP_URL || `${proto}://${host}`;
@@ -566,12 +607,13 @@ async function createServer() {
       subject_types_supported: ['public'],
       id_token_signing_alg_values_supported: ['ES256'],
       scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
-      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       code_challenge_methods_supported: ['S256'],
     });
   });
 
-  app.get('/.well-known/jwks.json', async (_req, res) => {
+  app.get('/.well-known/jwks.json', async (req, res) => {
+    applyOidcCors(req, res, true);
     const { publicJwk } = await getOidcKeyPair();
     res.json({ keys: [publicJwk] });
   });
@@ -1867,7 +1909,8 @@ async function createServer() {
   });
 
   app.post('/oauth/token', async (req, res) => {
-    const { grant_type, code, client_id, client_secret, redirect_uri, code_verifier } = req.body as Record<
+    applyOidcCors(req, res, false);
+    const { grant_type, code, client_id, client_secret, redirect_uri, code_verifier } = (req.body ?? {}) as Record<
       string,
       string
     >;
@@ -1945,8 +1988,13 @@ async function createServer() {
     });
   });
 
-  app.get(['/oauth/userinfo', '/api/auth/oauth2/userinfo'], (req, res) => {
-    const token = extractSessionToken(req);
+  const handleOidcUserinfo = (req: Request, res: Response) => {
+    applyOidcCors(req, res, false);
+    const bodyToken =
+      req.method === 'POST' && typeof (req.body as Record<string, unknown>)?.access_token === 'string'
+        ? String((req.body as Record<string, unknown>).access_token).trim()
+        : null;
+    const token = extractSessionToken(req) || bodyToken;
     if (!token) return res.status(401).json({ error: 'invalid_token' });
     const record = oauthAccessTokens.get(sha256(token));
     if (!record || record.expiresAt < Date.now()) {
@@ -1969,7 +2017,51 @@ async function createServer() {
       birthdate: user.birthDate,
       gender: user.gender,
     });
+  };
+
+  app.get(['/oauth/userinfo', '/api/auth/oauth2/userinfo'], handleOidcUserinfo);
+  app.post(['/oauth/userinfo', '/api/auth/oauth2/userinfo'], handleOidcUserinfo);
+
+  app.post('/oauth/revoke', (req, res) => {
+    applyOidcCors(req, res, false);
+    const rawToken = typeof (req.body as Record<string, unknown>)?.token === 'string'
+      ? String((req.body as Record<string, unknown>).token).trim()
+      : '';
+    if (rawToken) {
+      oauthAccessTokens.delete(sha256(rawToken));
+    }
+    return res.json({ ok: true });
   });
+
+  const handleOidcLogout = (req: Request, res: Response) => {
+    const token = extractSessionToken(req);
+    if (token) {
+      sessionsByHash.delete(sha256(token));
+    }
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol;
+    const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
+    const issuer = process.env.APP_URL || `${proto}://${host}`;
+    const rawRedirect =
+      typeof req.query.post_logout_redirect_uri === 'string'
+        ? req.query.post_logout_redirect_uri
+        : typeof (req.body as Record<string, unknown>)?.post_logout_redirect_uri === 'string'
+          ? String((req.body as Record<string, unknown>).post_logout_redirect_uri)
+          : null;
+    const safeTarget = resolveSafePostLogoutRedirect(
+      rawRedirect,
+      issuer,
+      getRegisteredOAuthOriginsLocal(),
+      { allowLocalhost: !IS_PROD }
+    );
+    res.setHeader(
+      'Set-Cookie',
+      'vz_session=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0'
+    );
+    return res.redirect(302, safeTarget);
+  };
+
+  app.get('/oauth/logout', handleOidcLogout);
+  app.post('/oauth/logout', handleOidcLogout);
 
   // ==========================================================================
   // Internal OIDC Client Registry RPCs (mirrors Cloudflare Worker Service Binding)

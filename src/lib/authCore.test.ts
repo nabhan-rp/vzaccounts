@@ -2,16 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
+  buildOidcCorsHeaders,
   buildTotpOtpauthUri,
   derivePkceChallengeS256,
   evaluateLogin2faPolicy,
   evaluateOneTimeUsernameClaim,
   evaluatePasswordStrength,
+  extractOriginFromUri,
   generateBase32Secret,
   generateRecoveryPhrase,
   generateTotpCode,
   generateUsernameSuggestions,
+  isTrustedOidcOrigin,
   isValidExternalEmail,
+  parseOidcPrivateJwk,
+  resolveSafePostLogoutRedirect,
   validateBirthDate,
   validateOAuthClientRegistration,
   validateOAuthRedirect,
@@ -693,3 +698,60 @@ test('theme helper validates modes and resolves light, dark, and system preferen
   assert.equal(resolveTheme('system', true), 'dark');
   assert.equal(resolveTheme('system', false), 'light');
 });
+
+test('OIDC CORS allowlist echoes trusted VZ/registered origins without wildcard on token/userinfo endpoints', () => {
+  assert.equal(isTrustedOidcOrigin('https://convert.vz.gay'), true);
+  assert.equal(isTrustedOidcOrigin('https://myaccount.vz.gay'), true);
+  assert.equal(isTrustedOidcOrigin('https://vz.gay'), true);
+  assert.equal(isTrustedOidcOrigin('https://mail.imy.li'), true);
+  assert.equal(isTrustedOidcOrigin('https://evil-vz.gay'), false);
+  assert.equal(isTrustedOidcOrigin('https://vz.gay.evil.example'), false);
+  assert.equal(isTrustedOidcOrigin('http://convert.vz.gay'), false);
+  assert.equal(isTrustedOidcOrigin('null'), false);
+  assert.equal(isTrustedOidcOrigin('http://localhost:3000'), false);
+  assert.equal(isTrustedOidcOrigin('http://localhost:3000', undefined, { allowLocalhost: true }), true);
+  assert.equal(
+    isTrustedOidcOrigin('https://partner.example.com', ['https://partner.example.com']),
+    true
+  );
+  assert.equal(extractOriginFromUri('https://convert.vz.gay/auth/callback'), 'https://convert.vz.gay');
+  assert.equal(extractOriginFromUri('javascript:alert(1)'), null);
+
+  const convertHeaders = buildOidcCorsHeaders({ origin: 'https://convert.vz.gay' });
+  assert.equal(convertHeaders['Access-Control-Allow-Origin'], 'https://convert.vz.gay');
+  assert.equal(convertHeaders.Vary, 'Origin');
+  assert.equal(convertHeaders['Access-Control-Allow-Credentials'], undefined);
+
+  const evilHeaders = buildOidcCorsHeaders({ origin: 'https://evil.example' });
+  assert.equal(evilHeaders['Access-Control-Allow-Origin'], undefined);
+  assert.equal(evilHeaders.Vary, 'Origin');
+
+  const metadataHeaders = buildOidcCorsHeaders({ origin: 'https://convert.vz.gay', publicMetadata: true });
+  assert.equal(metadataHeaders['Access-Control-Allow-Origin'], '*');
+});
+
+test('OIDC JWK parser handles raw/base64 EC P-256 keys safely and post-logout redirect prevents open redirects', () => {
+  const sampleJwk = { kty: 'EC', crv: 'P-256', x: 'abc', y: 'def', d: 'ghi' };
+  const rawJson = JSON.stringify(sampleJwk);
+  const b64Json = Buffer.from(rawJson, 'utf8').toString('base64');
+
+  assert.deepEqual(parseOidcPrivateJwk(rawJson), sampleJwk);
+  assert.deepEqual(parseOidcPrivateJwk(b64Json), sampleJwk);
+  assert.equal(parseOidcPrivateJwk('not-valid-jwk'), null);
+  assert.equal(parseOidcPrivateJwk(JSON.stringify({ kty: 'RSA', n: '1', e: 'AQAB' })), null);
+  assert.equal(parseOidcPrivateJwk(undefined), null);
+
+  assert.equal(
+    resolveSafePostLogoutRedirect('https://convert.vz.gay/dashboard', 'https://accounts.vz.gay'),
+    'https://convert.vz.gay/dashboard'
+  );
+  assert.equal(
+    resolveSafePostLogoutRedirect('https://evil.example/phish', 'https://accounts.vz.gay'),
+    'https://accounts.vz.gay/'
+  );
+  assert.equal(
+    resolveSafePostLogoutRedirect('javascript:alert(1)', 'https://accounts.vz.gay'),
+    'https://accounts.vz.gay/'
+  );
+});
+

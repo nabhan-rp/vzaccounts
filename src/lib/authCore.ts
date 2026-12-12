@@ -1233,3 +1233,170 @@ export function validateOAuthClientRegistration(
     },
   };
 }
+
+// ============================================================================
+// OIDC CORS Allowlist, Signing JWK Parsing & Safe Post-Logout Redirect
+// ============================================================================
+
+export function extractOriginFromUri(uri: string): string | null {
+  try {
+    const parsed = new URL(uri.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function isTrustedOidcOrigin(
+  origin: string | null | undefined,
+  extraAllowedOrigins?: Iterable<string>,
+  options?: { allowLocalhost?: boolean }
+): boolean {
+  if (!origin || typeof origin !== 'string') return false;
+  const trimmed = origin.trim();
+  if (!trimmed || trimmed === 'null') return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== trimmed) return false;
+
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol === 'https:') {
+    if (
+      host === 'vz.gay' ||
+      host.endsWith('.vz.gay') ||
+      host === 'imy.li' ||
+      host.endsWith('.imy.li')
+    ) {
+      return true;
+    }
+  }
+
+  if (
+    options?.allowLocalhost &&
+    parsed.protocol === 'http:' &&
+    (host === 'localhost' || host === '127.0.0.1')
+  ) {
+    return true;
+  }
+
+  if (extraAllowedOrigins) {
+    for (const allowed of extraAllowedOrigins) {
+      if (allowed && allowed.trim() === trimmed) return true;
+    }
+  }
+
+  return false;
+}
+
+export function buildOidcCorsHeaders(params: {
+  origin: string | null | undefined;
+  publicMetadata?: boolean;
+  extraAllowedOrigins?: Iterable<string>;
+  allowLocalhost?: boolean;
+}): Record<string, string> {
+  if (params.publicMetadata) {
+    return {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Headers': 'Accept, Content-Type',
+      'Access-Control-Max-Age': '600',
+    };
+  }
+
+  const origin = typeof params.origin === 'string' ? params.origin.trim() : '';
+  if (!isTrustedOidcOrigin(origin, params.extraAllowedOrigins, { allowLocalhost: params.allowLocalhost })) {
+    return { Vary: 'Origin' };
+  }
+
+  return {
+    'Access-Control-Allow-Origin': origin,
+    Vary: 'Origin',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept',
+    'Access-Control-Max-Age': '600',
+  };
+}
+
+export function parseOidcPrivateJwk(raw: string | undefined): JsonWebKey | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const candidates: string[] = [trimmed];
+  // Also tolerate Base64 / Base64URL-encoded JSON secrets
+  if (!trimmed.startsWith('{')) {
+    try {
+      const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+      const decoded = atob(padded);
+      if (decoded.trim().startsWith('{')) {
+        candidates.push(decoded.trim());
+      }
+    } catch {
+      // Ignore non-base64 strings
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as JsonWebKey;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        parsed.kty === 'EC' &&
+        parsed.crv === 'P-256' &&
+        typeof parsed.d === 'string' &&
+        parsed.d.length > 0 &&
+        typeof parsed.x === 'string' &&
+        parsed.x.length > 0 &&
+        typeof parsed.y === 'string' &&
+        parsed.y.length > 0
+      ) {
+        return parsed;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return null;
+}
+
+export function resolveSafePostLogoutRedirect(
+  rawUri: string | null | undefined,
+  issuer: string,
+  extraAllowedOrigins?: Iterable<string>,
+  options?: { allowLocalhost?: boolean }
+): string {
+  const fallback = `${issuer.replace(/\/+$/, '')}/`;
+  if (!rawUri || typeof rawUri !== 'string') return fallback;
+  const trimmed = rawUri.trim();
+  if (!trimmed || trimmed.length > 512) return fallback;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return fallback;
+  }
+
+  if (parsed.protocol !== 'https:' && !(options?.allowLocalhost && parsed.protocol === 'http:')) {
+    return fallback;
+  }
+
+  if (
+    parsed.origin === new URL(fallback).origin ||
+    isTrustedOidcOrigin(parsed.origin, extraAllowedOrigins, options)
+  ) {
+    return parsed.toString();
+  }
+
+  return fallback;
+}
+

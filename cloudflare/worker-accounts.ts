@@ -25,6 +25,7 @@ import type {
 import {
   PROTECTED_CORE_OAUTH_CLIENT_IDS,
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
+  appendSocialLinkResultParams,
   base64UrlEncode,
   buildOidcCorsHeaders,
   buildTotpOtpauthUri,
@@ -40,7 +41,9 @@ import {
   normalizeRecoveryPhrase,
   parseOidcPrivateJwk,
   resolveSafePostLogoutRedirect,
+  resolveSafeReturnTo,
   sanitizeUsername,
+  serializeSocialIdentityRow,
   validateBirthDate,
   validateOAuthClientRegistration,
   validateOAuthRedirect,
@@ -59,6 +62,7 @@ import {
   getPhoneChannelsConfig,
   getProviderCredentials,
   getSocialConfigStatus,
+  isAnySocialProvider,
   isOAuthSocialProvider,
   resolvePreferredPhoneChannel,
   type OAuthSocialProvider,
@@ -149,6 +153,107 @@ function buildOAuthPopupCallbackResponse(
     headers['Set-Cookie'] = buildSessionCookie(sessionToken);
   }
   return new Response(html, { status: 200, headers });
+}
+
+function buildSocialCallbackResponse(params: {
+  issuer: string;
+  provider: SocialProvider;
+  returnTo?: string | null;
+  sessionToken?: string;
+  linked?: boolean;
+  errorCode?: string;
+}): Response {
+  const { issuer, provider, returnTo, sessionToken, linked, errorCode } = params;
+  if (returnTo) {
+    const location =
+      linked || errorCode
+        ? appendSocialLinkResultParams(returnTo, { provider, linked, error: errorCode })
+        : returnTo;
+    const headers: Record<string, string> = {
+      Location: location,
+      'Cache-Control': 'no-store',
+      ...SECURITY_HEADERS,
+    };
+    if (sessionToken) {
+      headers['Set-Cookie'] = buildSessionCookie(sessionToken);
+    }
+    return new Response(null, { status: 302, headers });
+  }
+
+  if (isOAuthSocialProvider(provider)) {
+    return buildOAuthPopupCallbackResponse(issuer, provider, sessionToken, errorCode);
+  }
+
+  const fallbackLocation = errorCode
+    ? `${issuer}/?error=${encodeURIComponent(errorCode.replace(/[^a-zA-Z0-9_]/g, '') || 'legacy_login_failed')}`
+    : `${issuer}/`;
+  const headers: Record<string, string> = {
+    Location: fallbackLocation,
+    'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS,
+  };
+  if (sessionToken) {
+    headers['Set-Cookie'] = buildSessionCookie(sessionToken);
+  }
+  return new Response(null, { status: 302, headers });
+}
+
+async function linkSocialIdentityToUser(
+  env: Env,
+  params: {
+    userId: string;
+    provider: SocialProvider;
+    providerSub: string;
+    email: string;
+  }
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const targetUser = await env.AUTH_DB.prepare(
+    `SELECT id FROM users WHERE id = ? AND status = 'active' LIMIT 1`
+  )
+    .bind(params.userId)
+    .first<{ id: string }>();
+  if (!targetUser) {
+    return { ok: false, error: 'UNAUTHORIZED' };
+  }
+
+  const existing = await env.AUTH_DB.prepare(
+    `SELECT id, user_id FROM social_identities WHERE provider = ? AND provider_sub = ? LIMIT 1`
+  )
+    .bind(params.provider, params.providerSub)
+    .first<{ id: string; user_id: string }>();
+
+  if (existing) {
+    if (existing.user_id !== params.userId) {
+      return { ok: false, error: 'SOCIAL_ALREADY_LINKED' };
+    }
+    await env.AUTH_DB.prepare(
+      `UPDATE social_identities SET provider_email = ? WHERE id = ?`
+    )
+      .bind(normalizedEmail, existing.id)
+      .run();
+    return { ok: true };
+  }
+
+  await env.AUTH_DB.prepare(
+    `INSERT INTO social_identities (id, user_id, provider, provider_sub, provider_email)
+     VALUES (?, ?, ?, ?, ?)`
+  )
+    .bind(`soc_${randomToken(12)}`, params.userId, params.provider, params.providerSub, normalizedEmail)
+    .run();
+
+  try {
+    await env.AUTH_DB.prepare(
+      `INSERT INTO audit_events (id, user_id, event_type, user_agent)
+       VALUES (?, ?, ?, ?)`
+    )
+      .bind(`aud_${randomToken(12)}`, params.userId, `social_linked:${params.provider}`, 'oauth-link')
+      .run();
+  } catch {
+    // Non-blocking audit write
+  }
+
+  return { ok: true };
 }
 
 async function upsertSocialUserAndIssueSession(
@@ -1202,7 +1307,7 @@ export default {
            FROM users WHERE id = ? LIMIT 1`
         )
           .bind(body.userId)
-          .first();
+          .first<Record<string, string | number | null>>();
         if (!user) return json({ ok: false, error: 'NOT_FOUND' }, 404);
         const methods = await env.AUTH_DB.prepare(
           `SELECT id, method_type, label, enabled, verified_at, created_at
@@ -1216,11 +1321,77 @@ export default {
         )
           .bind(body.userId)
           .all();
+        const socialRes = await env.AUTH_DB.prepare(
+          `SELECT id, provider, provider_email, linked_at
+           FROM social_identities WHERE user_id = ? ORDER BY linked_at DESC`
+        )
+          .bind(body.userId)
+          .all<{
+            id: string;
+            provider: string;
+            provider_email: string | null;
+            linked_at: string;
+          }>();
+        const fallbackEmail = user.primary_email ? String(user.primary_email) : null;
+        const socialProviders = (socialRes.results ?? []).map((row) =>
+          serializeSocialIdentityRow(row, fallbackEmail)
+        );
         return json({
           ok: true,
           user,
           methods: methods.results ?? [],
           retiredUsernames: retired.results ?? [],
+          socialProviders,
+          socialIdentities: socialProviders,
+        });
+      }
+
+      if (path === '/internal/v1/security/social-unlink' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; provider?: string };
+        const provider = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+        if (!body.userId || !isAnySocialProvider(provider)) {
+          return json({ ok: false, error: 'INVALID_REQUEST' }, 400);
+        }
+        const user = await env.AUTH_DB.prepare(
+          `SELECT id, primary_email, primary_email_verified, password_enabled
+           FROM users WHERE id = ? AND status = 'active' LIMIT 1`
+        )
+          .bind(body.userId)
+          .first<{
+            id: string;
+            primary_email: string;
+            primary_email_verified: number;
+            password_enabled: number;
+          }>();
+        if (!user) return json({ ok: false, error: 'NOT_FOUND' }, 404);
+
+        const existingLinks = await env.AUTH_DB.prepare(
+          `SELECT id, provider, provider_email, linked_at
+           FROM social_identities WHERE user_id = ?`
+        )
+          .bind(body.userId)
+          .all<{ id: string; provider: string; provider_email: string | null; linked_at: string }>();
+        const links = existingLinks.results ?? [];
+        const remainingCount = links.filter((l) => l.provider !== provider).length;
+        if (remainingCount === 0 && !user.password_enabled && !user.primary_email_verified) {
+          return json({ ok: false, error: 'CANNOT_UNLINK_LAST_METHOD' }, 400);
+        }
+
+        await env.AUTH_DB.prepare(
+          `DELETE FROM social_identities WHERE user_id = ? AND provider = ?`
+        )
+          .bind(body.userId, provider)
+          .run();
+
+        const updatedSocialProviders = links
+          .filter((l) => l.provider !== provider)
+          .map((row) => serializeSocialIdentityRow(row, user.primary_email));
+
+        return json({
+          ok: true,
+          unlinked: provider,
+          socialProviders: updatedSocialProviders,
+          socialIdentities: updatedSocialProviders,
         });
       }
 
@@ -2068,15 +2239,50 @@ export default {
     // Unified Plug-and-Play OAuth 2.0 / OIDC (+ PKCE S256) Authorization URL & Redirect Start
     // Supports all 13 external providers: google, facebook, x, github, apple, microsoft,
     // tiktok, amazon, yahoo, linkedin, line, vk, yandex
+    // Also supports `?mode=link&return_to=<trusted_url>` for linking accounts from myaccount.vz.gay
     const socialStartMatch = path.match(/^\/api\/auth\/social\/([a-z0-9]+)\/(url|start)$/);
-    if (socialStartMatch && request.method === 'GET') {
+    if (socialStartMatch && socialStartMatch[1] !== 'auth0' && request.method === 'GET') {
       const provider = socialStartMatch[1];
       const mode = socialStartMatch[2];
       if (!isOAuthSocialProvider(provider)) {
         return json({ ok: false, error: 'UNSUPPORTED_PROVIDER' }, 400);
       }
+
+      const flowMode = url.searchParams.get('mode') === 'link' ? 'link' : 'login';
+      const rawReturnTo = url.searchParams.get('return_to') ?? url.searchParams.get('returnTo');
+      const extraOrigins =
+        rawReturnTo && !isTrustedOidcOrigin(extractOriginFromUri(rawReturnTo))
+          ? await loadRegisteredOAuthOrigins(env)
+          : undefined;
+      const safeReturnTo = resolveSafeReturnTo(rawReturnTo, issuer, extraOrigins);
+
       if (!getProviderCredentials(env, provider).ready) {
+        if (mode === 'start' && safeReturnTo) {
+          return buildSocialCallbackResponse({
+            issuer,
+            provider,
+            returnTo: safeReturnTo,
+            errorCode: 'PROVIDER_NOT_CONFIGURED',
+          });
+        }
         return json({ ok: false, error: 'PROVIDER_NOT_CONFIGURED' }, 503);
+      }
+
+      let linkUserId: string | undefined;
+      if (flowMode === 'link') {
+        const auth = await loadAuthenticatedSessionUser(request, env);
+        if (!auth) {
+          if (mode === 'start' && safeReturnTo) {
+            return buildSocialCallbackResponse({
+              issuer,
+              provider,
+              returnTo: safeReturnTo,
+              errorCode: 'UNAUTHORIZED',
+            });
+          }
+          return json({ ok: false, error: 'UNAUTHORIZED' }, 401);
+        }
+        linkUserId = auth.session.userId;
       }
 
       const state = randomToken(24);
@@ -2097,7 +2303,14 @@ export default {
 
       await env.SESSION_KV.put(
         `social_state:${provider}:${state}`,
-        JSON.stringify({ codeVerifier, redirectUri, deviceId }),
+        JSON.stringify({
+          codeVerifier,
+          redirectUri,
+          deviceId,
+          flowMode,
+          linkUserId,
+          returnTo: safeReturnTo,
+        }),
         { expirationTtl: 600 }
       );
 
@@ -2109,7 +2322,11 @@ export default {
 
     // Unified OAuth 2.0 / OIDC Callback Handler (supports GET and POST for Apple form_post)
     const socialCallbackMatch = path.match(/^\/api\/auth\/social\/([a-z0-9]+)\/callback\/?$/);
-    if (socialCallbackMatch && (request.method === 'GET' || request.method === 'POST')) {
+    if (
+      socialCallbackMatch &&
+      socialCallbackMatch[1] !== 'auth0' &&
+      (request.method === 'GET' || request.method === 'POST')
+    ) {
       const provider = socialCallbackMatch[1];
       if (!isOAuthSocialProvider(provider)) {
         return json({ ok: false, error: 'UNSUPPORTED_PROVIDER' }, 400);
@@ -2118,6 +2335,7 @@ export default {
       let code = '';
       let state = '';
       let callbackDeviceId = '';
+      let providerError = '';
       let appleUserJson: string | undefined;
 
       if (request.method === 'POST') {
@@ -2126,6 +2344,7 @@ export default {
           code = String(form.get('code') || '');
           state = String(form.get('state') || '');
           callbackDeviceId = String(form.get('device_id') || '');
+          providerError = String(form.get('error') || '');
           const rawUser = form.get('user');
           if (typeof rawUser === 'string' && rawUser) {
             appleUserJson = rawUser;
@@ -2137,9 +2356,10 @@ export default {
         code = url.searchParams.get('code') || '';
         state = url.searchParams.get('state') || '';
         callbackDeviceId = url.searchParams.get('device_id') || '';
+        providerError = url.searchParams.get('error') || '';
       }
 
-      if (!code || !state || !getProviderCredentials(env, provider).ready) {
+      if (!state) {
         return buildOAuthPopupCallbackResponse(issuer, provider, undefined, 'SOCIAL_LOGIN_FAILED');
       }
 
@@ -2149,22 +2369,71 @@ export default {
       if (!rawState) {
         return buildOAuthPopupCallbackResponse(issuer, provider, undefined, 'SOCIAL_LOGIN_FAILED');
       }
-      const { codeVerifier, redirectUri, deviceId } = JSON.parse(rawState) as {
+      const savedState = JSON.parse(rawState) as {
         codeVerifier: string;
         redirectUri: string;
         deviceId?: string;
+        flowMode?: 'login' | 'link';
+        linkUserId?: string;
+        returnTo?: string | null;
       };
+      const safeReturnTo = savedState.returnTo ?? null;
+
+      if (providerError || !code || !getProviderCredentials(env, provider).ready) {
+        return buildSocialCallbackResponse({
+          issuer,
+          provider,
+          returnTo: safeReturnTo,
+          errorCode: providerError ? 'SOCIAL_LOGIN_CANCELLED' : 'SOCIAL_LOGIN_FAILED',
+        });
+      }
 
       const exchange = await exchangeProviderCodeForProfile(provider, env, {
         code,
-        codeVerifier,
-        redirectUri,
-        deviceId: callbackDeviceId || deviceId,
+        codeVerifier: savedState.codeVerifier,
+        redirectUri: savedState.redirectUri,
+        deviceId: callbackDeviceId || savedState.deviceId,
         appleUserJson,
       });
 
       if (!exchange.ok) {
-        return buildOAuthPopupCallbackResponse(issuer, provider, undefined, exchange.error);
+        return buildSocialCallbackResponse({
+          issuer,
+          provider,
+          returnTo: safeReturnTo,
+          errorCode: exchange.error,
+        });
+      }
+
+      if (savedState.flowMode === 'link') {
+        if (!savedState.linkUserId) {
+          return buildSocialCallbackResponse({
+            issuer,
+            provider,
+            returnTo: safeReturnTo,
+            errorCode: 'UNAUTHORIZED',
+          });
+        }
+        const linkResult = await linkSocialIdentityToUser(env, {
+          userId: savedState.linkUserId,
+          provider: exchange.profile.provider,
+          providerSub: exchange.profile.providerSub,
+          email: exchange.profile.email,
+        });
+        if (!linkResult.ok) {
+          return buildSocialCallbackResponse({
+            issuer,
+            provider,
+            returnTo: safeReturnTo,
+            errorCode: linkResult.error,
+          });
+        }
+        return buildSocialCallbackResponse({
+          issuer,
+          provider,
+          returnTo: safeReturnTo,
+          linked: true,
+        });
       }
 
       const result = await upsertSocialUserAndIssueSession(env, ctx, {
@@ -2178,16 +2447,48 @@ export default {
         gender: exchange.profile.gender,
         birthPlace: exchange.profile.birthPlace,
       });
-      return buildOAuthPopupCallbackResponse(issuer, provider, result.sessionToken);
+      return buildSocialCallbackResponse({
+        issuer,
+        provider,
+        returnTo: safeReturnTo,
+        sessionToken: result.sessionToken,
+      });
     }
 
     if (path === '/api/auth/social/auth0/start' && request.method === 'GET') {
       const legacyIssuer = (env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay').replace(/\/+$/, '');
+      const flowMode = url.searchParams.get('mode') === 'link' ? 'link' : 'login';
+      const rawReturnTo = url.searchParams.get('return_to') ?? url.searchParams.get('returnTo');
+      const extraOrigins =
+        rawReturnTo && !isTrustedOidcOrigin(extractOriginFromUri(rawReturnTo))
+          ? await loadRegisteredOAuthOrigins(env)
+          : undefined;
+      const safeReturnTo = resolveSafeReturnTo(rawReturnTo, issuer, extraOrigins);
+
       if (!env.AUTH0_CLIENT_ID) {
         return Response.redirect(legacyIssuer, 302);
       }
+
+      let linkUserId: string | undefined;
+      if (flowMode === 'link') {
+        const auth = await loadAuthenticatedSessionUser(request, env);
+        if (!auth) {
+          return buildSocialCallbackResponse({
+            issuer,
+            provider: 'auth0',
+            returnTo: safeReturnTo,
+            errorCode: 'UNAUTHORIZED',
+          });
+        }
+        linkUserId = auth.session.userId;
+      }
+
       const state = randomToken(24);
-      await env.SESSION_KV.put(`auth0_state:${state}`, '1', { expirationTtl: 600 });
+      await env.SESSION_KV.put(
+        `auth0_state:${state}`,
+        JSON.stringify({ flowMode, linkUserId, returnTo: safeReturnTo }),
+        { expirationTtl: 600 }
+      );
       const authorizeUrl = new URL(`${legacyIssuer}/authorize`);
       authorizeUrl.searchParams.set('response_type', 'code');
       authorizeUrl.searchParams.set('client_id', env.AUTH0_CLIENT_ID);
@@ -2201,13 +2502,41 @@ export default {
       const legacyIssuer = (env.AUTH0_ISSUER_URL || 'https://legacy.accounts.vz.gay').replace(/\/+$/, '');
       const code = url.searchParams.get('code');
       const state = url.searchParams.get('state');
-      if (!code || !state || !env.AUTH0_CLIENT_ID || !env.AUTH0_CLIENT_SECRET) {
+      const providerError = url.searchParams.get('error');
+      if (!state) {
         return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
       }
-      const validState = await env.SESSION_KV.get(`auth0_state:${state}`);
+      const rawState = await env.SESSION_KV.get(`auth0_state:${state}`);
       await env.SESSION_KV.delete(`auth0_state:${state}`);
-      if (!validState) {
+      if (!rawState) {
         return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+      }
+
+      let flowMode: 'login' | 'link' = 'login';
+      let linkUserId: string | undefined;
+      let safeReturnTo: string | null = null;
+      if (rawState !== '1') {
+        try {
+          const parsed = JSON.parse(rawState) as {
+            flowMode?: 'login' | 'link';
+            linkUserId?: string;
+            returnTo?: string | null;
+          };
+          flowMode = parsed.flowMode === 'link' ? 'link' : 'login';
+          linkUserId = parsed.linkUserId;
+          safeReturnTo = parsed.returnTo ?? null;
+        } catch {
+          // Legacy plain state value fallback
+        }
+      }
+
+      if (providerError || !code || !env.AUTH0_CLIENT_ID || !env.AUTH0_CLIENT_SECRET) {
+        return buildSocialCallbackResponse({
+          issuer,
+          provider: 'auth0',
+          returnTo: safeReturnTo,
+          errorCode: providerError ? 'SOCIAL_LOGIN_CANCELLED' : 'legacy_login_failed',
+        });
       }
 
       const tokenResp = await fetch(`${legacyIssuer}/oauth/token`, {
@@ -2222,18 +2551,33 @@ export default {
         }),
       });
       if (!tokenResp.ok) {
-        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+        return buildSocialCallbackResponse({
+          issuer,
+          provider: 'auth0',
+          returnTo: safeReturnTo,
+          errorCode: 'legacy_login_failed',
+        });
       }
       const tokenData = (await tokenResp.json()) as { access_token?: string };
       if (!tokenData.access_token) {
-        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+        return buildSocialCallbackResponse({
+          issuer,
+          provider: 'auth0',
+          returnTo: safeReturnTo,
+          errorCode: 'legacy_login_failed',
+        });
       }
 
       const userInfoResp = await fetch(`${legacyIssuer}/userinfo`, {
         headers: { Authorization: `Bearer ${tokenData.access_token}` },
       });
       if (!userInfoResp.ok) {
-        return Response.redirect(`${issuer}/?error=legacy_login_failed`, 302);
+        return buildSocialCallbackResponse({
+          issuer,
+          provider: 'auth0',
+          returnTo: safeReturnTo,
+          errorCode: 'legacy_login_failed',
+        });
       }
       const profile = (await userInfoResp.json()) as {
         sub?: string;
@@ -2244,7 +2588,43 @@ export default {
         name?: string;
       };
       if (!profile.sub || !profile.email || profile.email_verified !== true) {
-        return Response.redirect(`${issuer}/?error=legacy_email_unverified`, 302);
+        return buildSocialCallbackResponse({
+          issuer,
+          provider: 'auth0',
+          returnTo: safeReturnTo,
+          errorCode: 'legacy_email_unverified',
+        });
+      }
+
+      if (flowMode === 'link') {
+        if (!linkUserId) {
+          return buildSocialCallbackResponse({
+            issuer,
+            provider: 'auth0',
+            returnTo: safeReturnTo,
+            errorCode: 'UNAUTHORIZED',
+          });
+        }
+        const linkResult = await linkSocialIdentityToUser(env, {
+          userId: linkUserId,
+          provider: 'auth0',
+          providerSub: profile.sub,
+          email: profile.email,
+        });
+        if (!linkResult.ok) {
+          return buildSocialCallbackResponse({
+            issuer,
+            provider: 'auth0',
+            returnTo: safeReturnTo,
+            errorCode: linkResult.error,
+          });
+        }
+        return buildSocialCallbackResponse({
+          issuer,
+          provider: 'auth0',
+          returnTo: safeReturnTo,
+          linked: true,
+        });
       }
 
       const result = await upsertSocialUserAndIssueSession(env, ctx, {
@@ -2255,13 +2635,11 @@ export default {
         lastName: profile.family_name,
       });
 
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: `${issuer}/`,
-          'Set-Cookie': buildSessionCookie(result.sessionToken),
-          ...SECURITY_HEADERS,
-        },
+      return buildSocialCallbackResponse({
+        issuer,
+        provider: 'auth0',
+        returnTo: safeReturnTo,
+        sessionToken: result.sessionToken,
       });
     }
 

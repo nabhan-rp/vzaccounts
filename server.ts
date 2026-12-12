@@ -7,6 +7,7 @@ import {
   PROTECTED_CORE_OAUTH_CLIENT_IDS,
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
   VZ_MAIL_DOMAIN,
+  appendSocialLinkResultParams,
   base64UrlEncode,
   buildOidcCorsHeaders,
   buildTotpOtpauthUri,
@@ -21,7 +22,9 @@ import {
   isValidExternalEmail,
   normalizeRecoveryPhrase,
   resolveSafePostLogoutRedirect,
+  resolveSafeReturnTo,
   sanitizeUsername,
+  serializeSocialIdentityRow,
   validateBirthDate,
   validateOAuthClientRegistration,
   validateOAuthRedirect,
@@ -166,6 +169,9 @@ const socialOAuthStates = new Map<
     codeVerifier: string;
     redirectUri: string;
     deviceId: string;
+    flowMode: 'login' | 'link';
+    linkUserId?: string;
+    returnTo: string | null;
     expiresAt: number;
   }
 >();
@@ -753,18 +759,52 @@ async function createServer() {
     }
   });
 
-  // Unified Plug-and-Play OAuth 2.0 / OIDC (+ PKCE S256) URL builder for all 13 external providers
-  app.get('/api/auth/social/:provider/url', (req, res) => {
-    const provider = req.params.provider;
+  // Unified Plug-and-Play OAuth 2.0 / OIDC (+ PKCE S256) URL builder & start redirect
+  app.get('/api/auth/social/:provider/:action', (req, res, next) => {
+    const { provider, action } = req.params;
+    if ((action !== 'url' && action !== 'start') || provider === 'auth0') return next();
     if (!isOAuthSocialProvider(provider)) {
       return res.status(400).json({ ok: false, error: 'UNSUPPORTED_PROVIDER' });
     }
+
+    const origin = getLocalAppOrigin(req);
+    const flowMode: 'login' | 'link' = req.query.mode === 'link' ? 'link' : 'login';
+    const rawReturnTo =
+      typeof req.query.return_to === 'string'
+        ? req.query.return_to
+        : typeof req.query.returnTo === 'string'
+          ? req.query.returnTo
+          : null;
+    const safeReturnTo = resolveSafeReturnTo(rawReturnTo, origin, getRegisteredOAuthOriginsLocal(), {
+      allowLocalhost: !IS_PROD,
+    });
+
     const envSource = process.env as SocialEnvSource;
     if (!getProviderCredentials(envSource, provider).ready) {
+      if (action === 'start' && safeReturnTo) {
+        return res.redirect(
+          302,
+          appendSocialLinkResultParams(safeReturnTo, { provider, error: 'PROVIDER_NOT_CONFIGURED' })
+        );
+      }
       return res.status(503).json({ ok: false, error: 'PROVIDER_NOT_CONFIGURED' });
     }
 
-    const origin = getLocalAppOrigin(req);
+    let linkUserId: string | undefined;
+    if (flowMode === 'link') {
+      const auth = getAuthenticatedUser(req);
+      if (!auth) {
+        if (action === 'start' && safeReturnTo) {
+          return res.redirect(
+            302,
+            appendSocialLinkResultParams(safeReturnTo, { provider, error: 'UNAUTHORIZED' })
+          );
+        }
+        return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      }
+      linkUserId = auth.user.id;
+    }
+
     const redirectUri = `${origin}/api/auth/social/${provider}/callback`;
     const state = crypto.randomBytes(24).toString('base64url');
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
@@ -789,9 +829,15 @@ async function createServer() {
       codeVerifier,
       redirectUri,
       deviceId,
+      flowMode,
+      linkUserId,
+      returnTo: safeReturnTo,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
 
+    if (action === 'start') {
+      return res.redirect(302, authorizeUrl);
+    }
     return res.json({ ok: true, url: authorizeUrl });
   });
 
@@ -811,6 +857,7 @@ async function createServer() {
       const code = String(source?.code || '');
       const state = String(source?.state || '');
       const callbackDeviceId = String(source?.device_id || '');
+      const providerError = String(source?.error || '');
       const appleUserJson =
         typeof source?.user === 'string' && source.user ? source.user : undefined;
 
@@ -818,14 +865,16 @@ async function createServer() {
       const saved = socialOAuthStates.get(state);
       socialOAuthStates.delete(state);
 
-      if (
-        !code ||
-        !saved ||
-        saved.provider !== provider ||
-        saved.expiresAt < Date.now() ||
-        !getProviderCredentials(envSource, provider).ready
-      ) {
+      if (!saved || saved.provider !== provider || saved.expiresAt < Date.now()) {
         return sendOAuthPopupCallbackHtml(res, provider, 'SOCIAL_LOGIN_FAILED');
+      }
+
+      if (providerError || !code || !getProviderCredentials(envSource, provider).ready) {
+        const errCode = providerError ? 'SOCIAL_LOGIN_CANCELLED' : 'SOCIAL_LOGIN_FAILED';
+        if (saved.returnTo) {
+          return res.redirect(302, appendSocialLinkResultParams(saved.returnTo, { provider, error: errCode }));
+        }
+        return sendOAuthPopupCallbackHtml(res, provider, errCode);
       }
 
       const exchange = await exchangeProviderCodeForProfile(provider, envSource, {
@@ -837,7 +886,47 @@ async function createServer() {
       });
 
       if (!exchange.ok) {
+        if (saved.returnTo) {
+          return res.redirect(
+            302,
+            appendSocialLinkResultParams(saved.returnTo, { provider, error: exchange.error })
+          );
+        }
         return sendOAuthPopupCallbackHtml(res, provider, exchange.error);
+      }
+
+      if (saved.flowMode === 'link') {
+        const target = saved.linkUserId ? usersById.get(saved.linkUserId) : undefined;
+        if (!target) {
+          if (saved.returnTo) {
+            return res.redirect(
+              302,
+              appendSocialLinkResultParams(saved.returnTo, { provider, error: 'UNAUTHORIZED' })
+            );
+          }
+          return sendOAuthPopupCallbackHtml(res, provider, 'UNAUTHORIZED');
+        }
+        const normalizedEmail = exchange.profile.email.trim().toLowerCase();
+        const existingIdx = target.socialProviders.findIndex((s) => s.provider === provider);
+        if (existingIdx >= 0) {
+          target.socialProviders[existingIdx] = {
+            ...target.socialProviders[existingIdx],
+            email: normalizedEmail,
+          };
+        } else {
+          target.socialProviders.push({
+            provider,
+            email: normalizedEmail,
+            linkedAt: new Date().toISOString(),
+          });
+        }
+        if (saved.returnTo) {
+          return res.redirect(
+            302,
+            appendSocialLinkResultParams(saved.returnTo, { provider, linked: true })
+          );
+        }
+        return sendOAuthPopupCallbackHtml(res, provider);
       }
 
       const fullName = [exchange.profile.firstName, exchange.profile.lastName]
@@ -853,6 +942,9 @@ async function createServer() {
         birthPlace: exchange.profile.birthPlace,
       });
       issueSession(res, user, [`social_${provider}`]);
+      if (saved.returnTo) {
+        return res.redirect(302, saved.returnTo);
+      }
       return sendOAuthPopupCallbackHtml(res, provider);
     }
   );
@@ -2064,8 +2156,81 @@ async function createServer() {
   app.post('/oauth/logout', handleOidcLogout);
 
   // ==========================================================================
-  // Internal OIDC Client Registry RPCs (mirrors Cloudflare Worker Service Binding)
+  // Internal Security Overview & OIDC Client Registry RPCs (mirrors CF Worker)
   // ==========================================================================
+  app.post('/internal/v1/security/overview', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const body = (req.body ?? {}) as { userId?: string };
+    if (!body.userId) return res.status(400).json({ ok: false, error: 'INVALID_USER' });
+    const user = usersById.get(body.userId);
+    if (!user) return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    const socialProviders = user.socialProviders.map((s) =>
+      serializeSocialIdentityRow(
+        { provider: s.provider, provider_email: s.email, linked_at: s.linkedAt },
+        user.primaryEmail
+      )
+    );
+    return res.json({
+      ok: true,
+      user: {
+        id: user.id,
+        username: user.username,
+        vz_mail: user.vzMail,
+        vz_mail_activated: user.vzMailActivated ? 1 : 0,
+        vz_mail_activated_at: user.vzMailActivatedAt,
+        one_time_username_eligible: user.oneTimeUsernameEligible ? 1 : 0,
+        one_time_username_claimed_at: user.oneTimeUsernameClaimedAt,
+        primary_email: user.primaryEmail,
+        primary_email_verified: user.primaryEmailVerified ? 1 : 0,
+        password_enabled: user.passwordEnabled ? 1 : 0,
+        recovery_email: user.recoveryEmail,
+        recovery_email_verified: user.recoveryEmailVerified ? 1 : 0,
+        phone_number: user.phoneNumber,
+        phone_channel: user.phoneChannel,
+        phone_verified: user.phoneVerified ? 1 : 0,
+      },
+      methods: getEnabled2faMethods(user).map((m) => ({
+        id: `m_${m}`,
+        method_type: m,
+        label: m,
+        enabled: 1,
+        verified_at: user.createdAt,
+        created_at: user.createdAt,
+      })),
+      retiredUsernames: [],
+      socialProviders,
+      socialIdentities: socialProviders,
+    });
+  });
+
+  app.post('/internal/v1/security/social-unlink', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const body = (req.body ?? {}) as { userId?: string; provider?: string };
+    const provider = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+    if (!body.userId || !isAnySocialProvider(provider)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+    }
+    const user = usersById.get(body.userId);
+    if (!user) return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    const remaining = user.socialProviders.filter((s) => s.provider !== provider);
+    if (remaining.length === 0 && !user.passwordEnabled && !user.primaryEmailVerified) {
+      return res.status(400).json({ ok: false, error: 'CANNOT_UNLINK_LAST_METHOD' });
+    }
+    user.socialProviders = remaining;
+    const serialized = remaining.map((s) =>
+      serializeSocialIdentityRow(
+        { provider: s.provider, provider_email: s.email, linked_at: s.linkedAt },
+        user.primaryEmail
+      )
+    );
+    return res.json({
+      ok: true,
+      unlinked: provider,
+      socialProviders: serialized,
+      socialIdentities: serialized,
+    });
+  });
+
   app.get('/internal/v1/oauth-clients', (req, res) => {
     if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
     const firstPartyParam = String(req.query.firstParty ?? '');

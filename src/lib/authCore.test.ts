@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
+  appendSocialLinkResultParams,
   buildOidcCorsHeaders,
   buildTotpOtpauthUri,
   derivePkceChallengeS256,
@@ -17,6 +18,8 @@ import {
   isValidExternalEmail,
   parseOidcPrivateJwk,
   resolveSafePostLogoutRedirect,
+  resolveSafeReturnTo,
+  serializeSocialIdentityRow,
   validateBirthDate,
   validateOAuthClientRegistration,
   validateOAuthRedirect,
@@ -754,4 +757,52 @@ test('OIDC JWK parser handles raw/base64 EC P-256 keys safely and post-logout re
     'https://accounts.vz.gay/'
   );
 });
+
+test('social link return_to validation blocks open redirects and serializes linked social identities cleanly', () => {
+  assert.equal(
+    resolveSafeReturnTo('https://myaccount.vz.gay/security?tab=signin', 'https://accounts.vz.gay'),
+    'https://myaccount.vz.gay/security?tab=signin'
+  );
+  assert.equal(
+    resolveSafeReturnTo('https://evil.example/steal', 'https://accounts.vz.gay'),
+    null
+  );
+  assert.equal(
+    resolveSafeReturnTo('javascript:alert(1)', 'https://accounts.vz.gay'),
+    null
+  );
+  assert.equal(
+    resolveSafeReturnTo('http://myaccount.vz.gay/security', 'https://accounts.vz.gay'),
+    null
+  );
+
+  const okUrl = appendSocialLinkResultParams('https://myaccount.vz.gay/security?tab=signin', {
+    provider: 'google',
+    linked: true,
+  });
+  const okParsed = new URL(okUrl);
+  assert.equal(okParsed.searchParams.get('tab'), 'signin');
+  assert.equal(okParsed.searchParams.get('linked'), 'google');
+  assert.equal(okParsed.searchParams.get('link_status'), 'ok');
+
+  const errUrl = appendSocialLinkResultParams('https://myaccount.vz.gay/security', {
+    provider: 'github',
+    error: 'SOCIAL_ALREADY_LINKED',
+  });
+  const errParsed = new URL(errUrl);
+  assert.equal(errParsed.searchParams.get('link_error'), 'SOCIAL_ALREADY_LINKED');
+  assert.equal(errParsed.searchParams.get('provider'), 'github');
+
+  const serialized = serializeSocialIdentityRow(
+    { provider: 'google', provider_email: 'nadia@gmail.com', linked_at: '2026-12-11T10:00:00Z' },
+    'fallback@example.com'
+  );
+  assert.deepEqual(serialized, {
+    provider: 'google',
+    email: 'nadia@gmail.com',
+    providerEmail: 'nadia@gmail.com',
+    linkedAt: '2026-12-11T10:00:00Z',
+  });
+});
+
 

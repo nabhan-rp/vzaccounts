@@ -1400,3 +1400,76 @@ export function resolveSafePostLogoutRedirect(
   return fallback;
 }
 
+export function resolveSafeReturnTo(
+  rawReturnTo: string | null | undefined,
+  issuer: string,
+  extraAllowedOrigins?: Iterable<string>,
+  options?: { allowLocalhost?: boolean }
+): string | null {
+  if (!rawReturnTo || typeof rawReturnTo !== 'string') return null;
+  const trimmed = rawReturnTo.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+
+  let parsed: URL;
+  let issuerOrigin: string;
+  try {
+    parsed = new URL(trimmed);
+    issuerOrigin = new URL(issuer).origin;
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && !(options?.allowLocalhost && parsed.protocol === 'http:')) {
+    return null;
+  }
+
+  if (
+    parsed.origin === issuerOrigin ||
+    isTrustedOidcOrigin(parsed.origin, extraAllowedOrigins, options)
+  ) {
+    return parsed.toString();
+  }
+
+  return null;
+}
+
+export function appendSocialLinkResultParams(
+  returnTo: string,
+  params: { provider: string; linked?: boolean; error?: string }
+): string {
+  const target = new URL(returnTo);
+  const safeProvider = params.provider.replace(/[^a-z0-9_-]/gi, '').toLowerCase();
+  if (params.error) {
+    const safeError = params.error.replace(/[^a-zA-Z0-9_]/g, '');
+    target.searchParams.set('link_error', safeError || 'SOCIAL_LOGIN_FAILED');
+    if (safeProvider) target.searchParams.set('provider', safeProvider);
+  } else if (params.linked) {
+    target.searchParams.set('linked', safeProvider || 'ok');
+    target.searchParams.set('link_status', 'ok');
+  }
+  return target.toString();
+}
+
+export function serializeSocialIdentityRow(
+  row: {
+    provider: string;
+    provider_email?: string | null;
+    linked_at?: string | null;
+  },
+  fallbackEmail?: string | null
+): {
+  provider: string;
+  email: string | null;
+  providerEmail: string | null;
+  linkedAt: string;
+} {
+  const email = row.provider_email || fallbackEmail || null;
+  return {
+    provider: String(row.provider),
+    email,
+    providerEmail: email,
+    linkedAt: row.linked_at ? String(row.linked_at) : new Date().toISOString(),
+  };
+}
+
+

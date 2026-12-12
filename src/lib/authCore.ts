@@ -1472,4 +1472,81 @@ export function serializeSocialIdentityRow(
   };
 }
 
+export interface SerializedConnectedApp {
+  clientId: string;
+  name: string;
+  clientName: string;
+  domain: string;
+  serviceDomain: string;
+  firstParty: boolean;
+  scopes: string[];
+  grantedAt: string;
+  lastUsedAt: string;
+}
+
+function sanitizeConnectedDomain(raw: string | null | undefined, fallback: string): string {
+  const candidate = (raw ?? '').trim().toLowerCase();
+  if (!candidate) return fallback;
+  const cleaned = candidate
+    .replace(/^https?:\/\//i, '')
+    .replace(/[/?#].*$/, '')
+    .trim();
+  if (!cleaned || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+export function serializeConnectedAppRow(row: {
+  client_id: string;
+  scopes_json?: string | null;
+  granted_at?: string | null;
+  client_name?: string | null;
+  service_domain?: string | null;
+  first_party?: number | boolean | null;
+}): SerializedConnectedApp {
+  const clientId = String(row.client_id ?? '').trim().toLowerCase();
+  const staticClient = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === clientId);
+
+  let scopes: string[] = ['openid', 'profile', 'email'];
+  if (typeof row.scopes_json === 'string' && row.scopes_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.scopes_json);
+      if (Array.isArray(parsed)) {
+        const filtered = parsed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+        if (filtered.length > 0) scopes = filtered;
+      }
+    } catch {
+      // Fallback to default OIDC scopes
+    }
+  }
+
+  const name =
+    (typeof row.client_name === 'string' && row.client_name.trim()) ||
+    staticClient?.name ||
+    clientId;
+  const domain = sanitizeConnectedDomain(
+    row.service_domain,
+    staticClient?.domain || 'www.vz.gay'
+  );
+  const firstParty =
+    row.first_party !== undefined && row.first_party !== null
+      ? Boolean(row.first_party)
+      : Boolean(staticClient?.firstParty);
+  const grantedAt = row.granted_at ? String(row.granted_at) : new Date().toISOString();
+
+  return {
+    clientId,
+    name,
+    clientName: name,
+    domain,
+    serviceDomain: domain,
+    firstParty,
+    scopes,
+    grantedAt,
+    lastUsedAt: grantedAt,
+  };
+}
+
+
 

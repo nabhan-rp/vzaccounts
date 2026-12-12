@@ -43,6 +43,7 @@ import {
   resolveSafePostLogoutRedirect,
   resolveSafeReturnTo,
   sanitizeUsername,
+  serializeConnectedAppRow,
   serializeSocialIdentityRow,
   validateBirthDate,
   validateOAuthClientRegistration,
@@ -1336,6 +1337,27 @@ export default {
         const socialProviders = (socialRes.results ?? []).map((row) =>
           serializeSocialIdentityRow(row, fallbackEmail)
         );
+        const consentsRes = await env.AUTH_DB.prepare(
+          `SELECT oc.client_id, oc.scopes_json, oc.granted_at,
+                  c.client_name, c.service_domain, c.first_party
+           FROM oauth_consents oc
+           LEFT JOIN oauth_clients c ON c.client_id = oc.client_id
+           WHERE oc.user_id = ?
+           ORDER BY oc.granted_at DESC
+           LIMIT 100`
+        )
+          .bind(body.userId)
+          .all<{
+            client_id: string;
+            scopes_json: string | null;
+            granted_at: string | null;
+            client_name: string | null;
+            service_domain: string | null;
+            first_party: number | null;
+          }>();
+        const connectedApps = (consentsRes.results ?? []).map((row) =>
+          serializeConnectedAppRow(row)
+        );
         return json({
           ok: true,
           user,
@@ -1343,6 +1365,69 @@ export default {
           retiredUsernames: retired.results ?? [],
           socialProviders,
           socialIdentities: socialProviders,
+          connectedApps,
+          oauthConsents: connectedApps,
+        });
+      }
+
+      if (path === '/internal/v1/security/consent-revoke' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; clientId?: string };
+        const cleanUserId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const cleanClientId =
+          typeof body.clientId === 'string' ? body.clientId.trim().toLowerCase() : '';
+        if (!cleanUserId || !/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanClientId)) {
+          return json({ ok: false, error: 'INVALID_REQUEST' }, 400);
+        }
+
+        await env.AUTH_DB.prepare(
+          `DELETE FROM oauth_consents WHERE user_id = ? AND client_id = ?`
+        )
+          .bind(cleanUserId, cleanClientId)
+          .run();
+
+        try {
+          await env.AUTH_DB.prepare(
+            `INSERT INTO audit_events (id, user_id, event_type, user_agent)
+             VALUES (?, ?, ?, ?)`
+          )
+            .bind(
+              `aud_${randomToken(12)}`,
+              cleanUserId,
+              `oauth_consent_revoked:${cleanClientId}`,
+              request.headers.get('User-Agent')?.slice(0, 160) ?? 'internal-rpc'
+            )
+            .run();
+        } catch {
+          // Non-blocking audit write
+        }
+
+        const remainingRes = await env.AUTH_DB.prepare(
+          `SELECT oc.client_id, oc.scopes_json, oc.granted_at,
+                  c.client_name, c.service_domain, c.first_party
+           FROM oauth_consents oc
+           LEFT JOIN oauth_clients c ON c.client_id = oc.client_id
+           WHERE oc.user_id = ?
+           ORDER BY oc.granted_at DESC
+           LIMIT 100`
+        )
+          .bind(cleanUserId)
+          .all<{
+            client_id: string;
+            scopes_json: string | null;
+            granted_at: string | null;
+            client_name: string | null;
+            service_domain: string | null;
+            first_party: number | null;
+          }>();
+        const connectedApps = (remainingRes.results ?? []).map((row) =>
+          serializeConnectedAppRow(row)
+        );
+        return json({
+          ok: true,
+          revoked: true,
+          clientId: cleanClientId,
+          connectedApps,
+          oauthConsents: connectedApps,
         });
       }
 
@@ -3420,6 +3505,25 @@ export default {
       const finalScopes = grantedScopes.length > 0 ? grantedScopes : ['openid'];
 
       try {
+        if (check.client.firstParty) {
+          await env.AUTH_DB.prepare(
+            `INSERT OR IGNORE INTO oauth_clients (
+              client_id, client_name, service_domain, description_id, description_en,
+              client_type, redirect_uris_json, allowed_scopes_json, first_party
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+          )
+            .bind(
+              check.client.clientId,
+              check.client.name,
+              check.client.domain,
+              check.client.description.id,
+              check.client.description.en,
+              check.client.clientType,
+              JSON.stringify(check.client.redirectUris),
+              JSON.stringify(check.client.allowedScopes)
+            )
+            .run();
+        }
         await env.AUTH_DB.prepare(
           `INSERT INTO oauth_consents (user_id, client_id, scopes_json, granted_at)
            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
@@ -3430,7 +3534,7 @@ export default {
           .bind(auth.session.userId, check.client.clientId, JSON.stringify(finalScopes))
           .run();
       } catch {
-        // Do not block authorization if client exists only in static fallback before D1 seed
+        // Do not block authorization if D1 consent persistence fails transiently
       }
 
       const code = randomToken(24);

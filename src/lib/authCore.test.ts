@@ -19,6 +19,7 @@ import {
   parseOidcPrivateJwk,
   resolveSafePostLogoutRedirect,
   resolveSafeReturnTo,
+  serializeConnectedAppRow,
   serializeSocialIdentityRow,
   validateBirthDate,
   validateOAuthClientRegistration,
@@ -804,5 +805,48 @@ test('social link return_to validation blocks open redirects and serializes link
     linkedAt: '2026-12-11T10:00:00Z',
   });
 });
+
+test('connected apps serializer resolves first-party fallback metadata and sanitizes third-party domains', () => {
+  // First-party service with null LEFT JOIN metadata falls back cleanly to static registry
+  const convertApp = serializeConnectedAppRow({
+    client_id: 'vzconvert',
+    scopes_json: '["openid","profile","email"]',
+    granted_at: '2026-12-11T12:00:00Z',
+    client_name: null,
+    service_domain: null,
+    first_party: null,
+  });
+  assert.equal(convertApp.clientId, 'vzconvert');
+  assert.equal(convertApp.name, 'VZ Convert');
+  assert.equal(convertApp.domain, 'convert.vz.gay');
+  assert.equal(convertApp.firstParty, true);
+  assert.deepEqual(convertApp.scopes, ['openid', 'profile', 'email']);
+  assert.equal(convertApp.grantedAt, '2026-12-11T12:00:00Z');
+  assert.equal(convertApp.lastUsedAt, '2026-12-11T12:00:00Z');
+
+  // Third-party app strips scheme/path and rejects javascript: injection
+  const thirdParty = serializeConnectedAppRow({
+    client_id: 'marimenulis',
+    scopes_json: '["openid","profile"]',
+    granted_at: '2026-11-19T08:00:00Z',
+    client_name: 'MariMenulis Web',
+    service_domain: 'https://marimenulisweb.vercel.app/login',
+    first_party: 0,
+  });
+  assert.equal(thirdParty.firstParty, false);
+  assert.equal(thirdParty.domain, 'marimenulisweb.vercel.app');
+
+  const maliciousDomain = serializeConnectedAppRow({
+    client_id: 'badapp',
+    scopes_json: 'invalid-json',
+    granted_at: '2026-12-11T00:00:00Z',
+    client_name: 'Bad App',
+    service_domain: 'javascript:alert(1)',
+    first_party: 0,
+  });
+  assert.equal(maliciousDomain.domain, 'www.vz.gay');
+  assert.deepEqual(maliciousDomain.scopes, ['openid', 'profile', 'email']);
+});
+
 
 

@@ -24,6 +24,7 @@ import {
   resolveSafePostLogoutRedirect,
   resolveSafeReturnTo,
   sanitizeUsername,
+  serializeConnectedAppRow,
   serializeSocialIdentityRow,
   validateBirthDate,
   validateOAuthClientRegistration,
@@ -174,6 +175,11 @@ const socialOAuthStates = new Map<
     returnTo: string | null;
     expiresAt: number;
   }
+>();
+
+const oauthConsentsByUser = new Map<
+  string,
+  Map<string, { clientId: string; scopes: string[]; grantedAt: string }>
 >();
 
 function getLocalAppOrigin(req: Request): string {
@@ -1984,6 +1990,18 @@ async function createServer() {
       return res.json({ ok: true, redirectUrl: targetUrl.toString() });
     }
 
+    const grantedScopes = (scope || 'openid profile email')
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const userConsents = oauthConsentsByUser.get(auth.user.id) ?? new Map();
+    userConsents.set(clientId!, {
+      clientId: clientId!,
+      scopes: grantedScopes.length > 0 ? grantedScopes : ['openid'],
+      grantedAt: new Date().toISOString(),
+    });
+    oauthConsentsByUser.set(auth.user.id, userConsents);
+
     const code = crypto.randomBytes(24).toString('base64url');
     oauthCodes.set(code, {
       userId: auth.user.id,
@@ -2170,6 +2188,25 @@ async function createServer() {
         user.primaryEmail
       )
     );
+    const serializeUserConnectedAppsLocal = (uid: string) => {
+      const userMap = oauthConsentsByUser.get(uid);
+      if (!userMap) return [];
+      return Array.from(userMap.values())
+        .sort((a, b) => b.grantedAt.localeCompare(a.grantedAt))
+        .map((c) => {
+          const client = oauthClientsStore.get(c.clientId);
+          return serializeConnectedAppRow({
+            client_id: c.clientId,
+            scopes_json: JSON.stringify(c.scopes),
+            granted_at: c.grantedAt,
+            client_name: client?.name ?? null,
+            service_domain: client?.domain ?? null,
+            first_party: client ? (client.firstParty ? 1 : 0) : null,
+          });
+        });
+    };
+
+    const connectedApps = serializeUserConnectedAppsLocal(user.id);
     return res.json({
       ok: true,
       user: {
@@ -2200,6 +2237,43 @@ async function createServer() {
       retiredUsernames: [],
       socialProviders,
       socialIdentities: socialProviders,
+      connectedApps,
+      oauthConsents: connectedApps,
+    });
+  });
+
+  app.post('/internal/v1/security/consent-revoke', (req, res) => {
+    if (!verifyInternalRpc(req)) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const body = (req.body ?? {}) as { userId?: string; clientId?: string };
+    const cleanUserId = typeof body.userId === 'string' ? body.userId.trim() : '';
+    const cleanClientId =
+      typeof body.clientId === 'string' ? body.clientId.trim().toLowerCase() : '';
+    if (!cleanUserId || !/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanClientId)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
+    }
+    const userMap = oauthConsentsByUser.get(cleanUserId);
+    if (userMap) {
+      userMap.delete(cleanClientId);
+    }
+    const connectedApps = Array.from(userMap?.values() ?? [])
+      .sort((a, b) => b.grantedAt.localeCompare(a.grantedAt))
+      .map((c) => {
+        const client = oauthClientsStore.get(c.clientId);
+        return serializeConnectedAppRow({
+          client_id: c.clientId,
+          scopes_json: JSON.stringify(c.scopes),
+          granted_at: c.grantedAt,
+          client_name: client?.name ?? null,
+          service_domain: client?.domain ?? null,
+          first_party: client ? (client.firstParty ? 1 : 0) : null,
+        });
+      });
+    return res.json({
+      ok: true,
+      revoked: true,
+      clientId: cleanClientId,
+      connectedApps,
+      oauthConsents: connectedApps,
     });
   });
 

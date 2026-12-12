@@ -23,6 +23,7 @@ import {
 } from '../lib/apiClient';
 import { DICTIONARY, type Locale } from '../lib/i18n';
 import { getActivePhoneChannels } from '../lib/socialOAuth';
+import { getBrowserPasskeyAssertion } from '../lib/webauthn';
 import { AuthShell } from './AuthShell';
 import { PhoneRecoverySection } from './PhoneRecoverySection';
 import {
@@ -111,6 +112,7 @@ export function LoginFlow({
   const [socialModal, setSocialModal] = useState<OAuthSocialProvider | null>(null);
   const [socialEmail, setSocialEmail] = useState('');
   const [socialName, setSocialName] = useState('');
+  const [socialConfigLoaded, setSocialConfigLoaded] = useState(false);
   const [socialConfig, setSocialConfig] = useState<SocialConfigResponse>({
     google: false,
     facebook: false,
@@ -127,6 +129,7 @@ export function LoginFlow({
     yandex: false,
     legacyAuthUrl: 'https://legacy.accounts.vz.gay',
     legacyOAuthReady: true,
+    isLocalDev: false,
     phoneChannels: {
       whatsapp: false,
       telegram: false,
@@ -140,25 +143,31 @@ export function LoginFlow({
     let active = true;
     (async () => {
       const res = await apiRequest<SocialConfigResponse>('/api/auth/social/config');
-      if (!active || !res.ok) return;
-      setSocialConfig((prev) => ({
-        google: Boolean(res.data.google),
-        facebook: Boolean(res.data.facebook),
-        x: Boolean(res.data.x),
-        github: Boolean(res.data.github),
-        apple: Boolean(res.data.apple),
-        microsoft: Boolean(res.data.microsoft),
-        tiktok: Boolean(res.data.tiktok),
-        amazon: Boolean(res.data.amazon),
-        yahoo: Boolean(res.data.yahoo),
-        linkedin: Boolean(res.data.linkedin),
-        line: Boolean(res.data.line),
-        vk: Boolean(res.data.vk),
-        yandex: Boolean(res.data.yandex),
-        legacyAuthUrl: res.data.legacyAuthUrl || prev.legacyAuthUrl,
-        legacyOAuthReady: res.data.legacyOAuthReady ?? prev.legacyOAuthReady,
-        phoneChannels: res.data.phoneChannels ?? prev.phoneChannels,
-      }));
+      if (!active) return;
+      if (res.ok) {
+        setSocialConfig((prev) => ({
+          google: Boolean(res.data.google),
+          facebook: Boolean(res.data.facebook),
+          x: Boolean(res.data.x),
+          github: Boolean(res.data.github),
+          apple: Boolean(res.data.apple),
+          microsoft: Boolean(res.data.microsoft),
+          tiktok: Boolean(res.data.tiktok),
+          amazon: Boolean(res.data.amazon),
+          yahoo: Boolean(res.data.yahoo),
+          linkedin: Boolean(res.data.linkedin),
+          line: Boolean(res.data.line),
+          vk: Boolean(res.data.vk),
+          yandex: Boolean(res.data.yandex),
+          legacyAuthUrl: res.data.legacyAuthUrl || prev.legacyAuthUrl,
+          legacyOAuthReady: res.data.legacyOAuthReady ?? prev.legacyOAuthReady,
+          isLocalDev: Boolean(res.data.isLocalDev),
+          turnstileSiteKey: res.data.turnstileSiteKey,
+          turnstileRequired: res.data.turnstileRequired,
+          phoneChannels: res.data.phoneChannels ?? prev.phoneChannels,
+        }));
+      }
+      setSocialConfigLoaded(true);
     })();
     return () => {
       active = false;
@@ -211,7 +220,11 @@ export function LoginFlow({
       }
       return;
     }
-    // Interactive preview fallback when provider credentials are not configured yet
+    if (!socialConfig.isLocalDev) {
+      setError(translateError('PROVIDER_NOT_CONFIGURED', locale));
+      return;
+    }
+    // Interactive preview fallback ONLY in local development
     setSocialEmail('');
     setSocialName('');
     setSocialModal(provider);
@@ -394,20 +407,50 @@ export function LoginFlow({
   async function handlePasskeySignIn(targetIdentifier?: string) {
     setError('');
     setLoading(true);
-    const res = await apiRequest<{ ok: boolean; token?: string; user?: PublicUser }>(
-      '/api/auth/login/passkey',
+    const optRes = await apiRequest<{
+      ok: boolean;
+      challengeId?: string;
+      challenge?: string;
+      rpId?: string;
+      allowCredentialIds?: string[];
+    }>('/api/auth/passkey/login/options', {
+      method: 'POST',
+      body: targetIdentifier ? { identifier: targetIdentifier } : {},
+    });
+    if (!optRes.ok || !optRes.data.challengeId || !optRes.data.challenge || !optRes.data.rpId) {
+      setLoading(false);
+      setError(translateError(optRes.data.error, locale));
+      return;
+    }
+
+    const assertionRes = await getBrowserPasskeyAssertion({
+      challenge: optRes.data.challenge,
+      rpId: optRes.data.rpId,
+      allowCredentialIds: optRes.data.allowCredentialIds,
+    });
+    if (!assertionRes.ok) {
+      setLoading(false);
+      setError(translateError(assertionRes.error, locale));
+      return;
+    }
+
+    const verifyRes = await apiRequest<{ ok: boolean; token?: string; user?: PublicUser }>(
+      '/api/auth/passkey/login/verify',
       {
         method: 'POST',
-        body: targetIdentifier ? { identifier: targetIdentifier } : {},
+        body: {
+          challengeId: optRes.data.challengeId,
+          assertion: assertionRes.assertion,
+        },
       }
     );
     setLoading(false);
-    if (!res.ok || !res.data.user) {
-      setError(translateError(res.data.error, locale));
+    if (!verifyRes.ok || !verifyRes.data.user) {
+      setError(translateError(verifyRes.data.error, locale));
       return;
     }
-    if (res.data.token) setSessionToken(res.data.token);
-    onAuthenticated(res.data.user);
+    if (verifyRes.data.token) setSessionToken(verifyRes.data.token);
+    onAuthenticated(verifyRes.data.user);
   }
 
   async function handleSend2faOtp(method: 'recovery_email' | 'phone_otp', channel?: PhoneChannel) {
@@ -439,12 +482,41 @@ export function LoginFlow({
       challengeToken,
       method: active2faMethod,
     };
-    if (active2faMethod === 'recovery_phrase') {
+
+    if (active2faMethod === 'passkey') {
+      const optRes = await apiRequest<{
+        ok: boolean;
+        challengeId?: string;
+        challenge?: string;
+        rpId?: string;
+        allowCredentialIds?: string[];
+      }>('/api/auth/2fa/passkey/options', {
+        method: 'POST',
+        body: { challengeToken },
+      });
+      if (!optRes.ok || !optRes.data.challengeId || !optRes.data.challenge || !optRes.data.rpId) {
+        setLoading(false);
+        setError(translateError(optRes.data.error, locale));
+        return;
+      }
+      const assertionRes = await getBrowserPasskeyAssertion({
+        challenge: optRes.data.challenge,
+        rpId: optRes.data.rpId,
+        allowCredentialIds: optRes.data.allowCredentialIds,
+      });
+      if (!assertionRes.ok) {
+        setLoading(false);
+        setError(translateError(assertionRes.error, locale));
+        return;
+      }
+      payload.passkeyChallengeId = optRes.data.challengeId;
+      payload.passkeyAssertion = assertionRes.assertion;
+    } else if (active2faMethod === 'recovery_phrase') {
       payload.phraseAnswers = phraseIndices.map((idx) => ({
         index: idx,
         word: (phraseAnswers[idx] || '').trim(),
       }));
-    } else if (active2faMethod !== 'passkey') {
+    } else {
       payload.code = mfaCode.trim();
     }
 
@@ -579,7 +651,7 @@ export function LoginFlow({
 
           <div className="space-y-2">
             <FloatingInput
-              label={t.identifierLabel}
+              label={phoneRecoveryEnabled ? t.identifierLabelWithPhone : t.identifierLabel}
               value={identifier}
               onChange={(e) => setIdentifier(e.target.value)}
               autoComplete="username"
@@ -608,34 +680,56 @@ export function LoginFlow({
               <div className="flex-grow border-t border-[#E0E2E0]" />
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              {PRIMARY_SOCIAL_PROVIDERS.map((provider) => {
-                const label = SOCIAL_PROVIDER_LABELS[provider];
-                return (
-                  <button
-                    key={provider}
-                    type="button"
-                    aria-label={t.continueWithProvider(label)}
-                    onClick={() => handleOAuthProviderClick(provider)}
-                    disabled={loading}
-                    className="flex min-h-[42px] items-center justify-center gap-2 rounded-full border border-[#C4C7C5] bg-white px-3.5 py-2 text-sm font-medium text-[#1F1F1F] transition-colors hover:bg-[#F8FAFD] focus-visible:outline-2 focus-visible:outline-[#0B57D0]"
-                  >
-                    <SocialProviderIcon provider={provider} />
-                    <span className="truncate">{label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {(() => {
+              const visiblePrimary =
+                socialConfigLoaded && !socialConfig.isLocalDev
+                  ? PRIMARY_SOCIAL_PROVIDERS.filter((p) => socialConfig[p])
+                  : PRIMARY_SOCIAL_PROVIDERS;
+              const visibleExtended =
+                socialConfigLoaded && !socialConfig.isLocalDev
+                  ? getVisibleExtendedSocialProviders(socialConfig).filter((p) => socialConfig[p])
+                  : getVisibleExtendedSocialProviders(socialConfig);
+              return (
+                <>
+                  {visiblePrimary.length > 0 && (
+                    <div
+                      className={`grid gap-2 ${
+                        visiblePrimary.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                      }`}
+                    >
+                      {visiblePrimary.map((provider) => {
+                        const label = SOCIAL_PROVIDER_LABELS[provider];
+                        return (
+                          <button
+                            key={provider}
+                            type="button"
+                            aria-label={t.continueWithProvider(label)}
+                            onClick={() => handleOAuthProviderClick(provider)}
+                            disabled={loading}
+                            className="flex min-h-[42px] items-center justify-center gap-2 rounded-full border border-[#C4C7C5] bg-white px-3.5 py-2 text-sm font-medium text-[#1F1F1F] transition-colors hover:bg-[#F8FAFD] focus-visible:outline-2 focus-visible:outline-[#0B57D0]"
+                          >
+                            <SocialProviderIcon provider={provider} />
+                            <span className="truncate">{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
-            <button
-              type="button"
-              onClick={() => setMoreProvidersOpen(true)}
-              disabled={loading}
-              className="flex min-h-[40px] w-full items-center justify-between rounded-full border border-[#E0E2E0] bg-white px-4 py-2 text-xs font-medium text-[#444746] transition-colors hover:border-[#C4C7C5] hover:bg-[#F8FAFD] hover:text-[#1F1F1F] focus-visible:outline-2 focus-visible:outline-[#0B57D0]"
-            >
-              <span className="truncate">{t.moreSocialProviders}</span>
-              <ChevronRight className="h-4 w-4 shrink-0 text-[#444746]" />
-            </button>
+                  {visibleExtended.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setMoreProvidersOpen(true)}
+                      disabled={loading}
+                      className="flex min-h-[40px] w-full items-center justify-between rounded-full border border-[#E0E2E0] bg-white px-4 py-2 text-xs font-medium text-[#444746] transition-colors hover:border-[#C4C7C5] hover:bg-[#F8FAFD] hover:text-[#1F1F1F] focus-visible:outline-2 focus-visible:outline-[#0B57D0]"
+                    >
+                      <span className="truncate">{t.moreSocialProviders}</span>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-[#444746]" />
+                    </button>
+                  )}
+                </>
+              );
+            })()}
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
@@ -1302,7 +1396,10 @@ export function LoginFlow({
         <div className="space-y-4">
           <p className="text-sm leading-relaxed text-[#444746]">{t.moreSocialModalSubtitle}</p>
           <div className="flex flex-wrap justify-center gap-2.5">
-            {getVisibleExtendedSocialProviders(socialConfig).map((provider) => {
+            {(socialConfigLoaded && !socialConfig.isLocalDev
+              ? getVisibleExtendedSocialProviders(socialConfig).filter((p) => socialConfig[p])
+              : getVisibleExtendedSocialProviders(socialConfig)
+            ).map((provider) => {
               const label = SOCIAL_PROVIDER_LABELS[provider];
               return (
                 <button
@@ -1325,48 +1422,50 @@ export function LoginFlow({
         </div>
       </ModalDialog>
 
-      {/* SOCIAL LOGIN MODAL (interactive fallback when external provider keys are not yet configured) */}
-      <ModalDialog
-        open={socialModal !== null}
-        title={
-          socialModal
-            ? t.continueWithProvider(SOCIAL_PROVIDER_LABELS[socialModal])
-            : t.continueGoogle
-        }
-        onClose={() => setSocialModal(null)}
-      >
-        <form onSubmit={handleSocialSubmit} className="space-y-4">
-          <p className="text-sm leading-relaxed text-[#444746]">
-            {locale === 'id'
-              ? `Masuk menggunakan akun ${
-                  socialModal ? SOCIAL_PROVIDER_LABELS[socialModal] : 'Google'
-                } Anda untuk terhubung otomatis ke ekosistem VZ.`
-              : `Sign in with your ${
-                  socialModal ? SOCIAL_PROVIDER_LABELS[socialModal] : 'Google'
-                } account to connect seamlessly to the VZ ecosystem.`}
-          </p>
-          <ErrorBanner message={error} />
-          <FloatingInput
-            label={locale === 'id' ? 'Alamat email akun' : 'Account email address'}
-            type="email"
-            value={socialEmail}
-            onChange={(e) => setSocialEmail(e.target.value)}
-            autoFocus
-            required
-          />
-          <FloatingInput
-            label={locale === 'id' ? 'Nama lengkap (opsional)' : 'Full name (optional)'}
-            value={socialName}
-            onChange={(e) => setSocialName(e.target.value)}
-          />
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <TextButton onClick={() => setSocialModal(null)}>{t.cancel}</TextButton>
-            <PrimaryButton type="submit" loading={loading}>
-              {t.continue}
-            </PrimaryButton>
-          </div>
-        </form>
-      </ModalDialog>
+      {/* SOCIAL LOGIN MODAL (STRICTLY local development only — never rendered in production) */}
+      {socialConfig.isLocalDev && (
+        <ModalDialog
+          open={socialModal !== null}
+          title={
+            socialModal
+              ? t.continueWithProvider(SOCIAL_PROVIDER_LABELS[socialModal])
+              : t.continueGoogle
+          }
+          onClose={() => setSocialModal(null)}
+        >
+          <form onSubmit={handleSocialSubmit} className="space-y-4">
+            <p className="text-sm leading-relaxed text-[#444746]">
+              {locale === 'id'
+                ? `Masuk menggunakan akun ${
+                    socialModal ? SOCIAL_PROVIDER_LABELS[socialModal] : 'Google'
+                  } Anda untuk terhubung otomatis ke ekosistem VZ.`
+                : `Sign in with your ${
+                    socialModal ? SOCIAL_PROVIDER_LABELS[socialModal] : 'Google'
+                  } account to connect seamlessly to the VZ ecosystem.`}
+            </p>
+            <ErrorBanner message={error} />
+            <FloatingInput
+              label={locale === 'id' ? 'Alamat email akun' : 'Account email address'}
+              type="email"
+              value={socialEmail}
+              onChange={(e) => setSocialEmail(e.target.value)}
+              autoFocus
+              required
+            />
+            <FloatingInput
+              label={locale === 'id' ? 'Nama lengkap (opsional)' : 'Full name (optional)'}
+              value={socialName}
+              onChange={(e) => setSocialName(e.target.value)}
+            />
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <TextButton onClick={() => setSocialModal(null)}>{t.cancel}</TextButton>
+              <PrimaryButton type="submit" loading={loading}>
+                {t.continue}
+              </PrimaryButton>
+            </div>
+          </form>
+        </ModalDialog>
+      )}
     </AuthShell>
   );
 }

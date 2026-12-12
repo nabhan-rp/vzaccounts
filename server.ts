@@ -42,18 +42,33 @@ import {
 } from './src/lib/authCore';
 import {
   buildProviderAuthorizeUrl,
+  buildReverseOtpDeepLink,
+  computeHmacSha256Hex,
   exchangeProviderCodeForProfile,
+  extractReverseOtpCode,
+  getActiveOtpDeliveryChannels,
   getActivePhoneChannels,
+  getActiveReverseOtpChannels,
   getPhoneChannelsConfig,
+  getPhoneVerificationMethodsConfig,
   getProviderCredentials,
   getSocialConfigStatus,
   isAnySocialProvider,
   isOAuthSocialProvider,
   resolvePreferredPhoneChannel,
   type OAuthSocialProvider,
+  type PhoneOtpDeliveryChannel,
+  type ReverseOtpChannel,
   type SocialEnvSource,
   type SocialProvider,
 } from './src/lib/socialOAuth';
+import {
+  pickRecoveryChallengeIndices,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+  type WebAuthnAssertionPayload,
+  type WebAuthnRegistrationPayload,
+} from './src/lib/webauthn';
 
 dotenv.config();
 
@@ -126,6 +141,8 @@ interface PasskeyRecord {
   id: string;
   label: string;
   credentialId: string;
+  publicKeyJwk: JsonWebKey;
+  signCount: number;
   createdAt: string;
 }
 
@@ -154,6 +171,7 @@ interface UserRecord {
   phoneNumber: string | null;
   phoneChannel: PhoneChannel;
   phoneVerified: boolean;
+  phone2faEnabled?: boolean;
   totpSecret: string | null;
   totpEnabled: boolean;
   recoveryPhraseWords: string[] | null;
@@ -188,6 +206,23 @@ function getLocalAppOrigin(req: Request): string {
   }
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol;
   const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
+
+function getWebAuthnOrigin(req: Request): string {
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || `localhost:${PORT}`;
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+  const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (reqOrigin) {
+    try {
+      const parsed = new URL(reqOrigin);
+      if (parsed.host === host) {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid origin
+    }
+  }
   return `${proto}://${host}`.replace(/\/+$/, '');
 }
 
@@ -298,10 +333,58 @@ const retiredUsernames = new Map<
 >();
 const sessionsByHash = new Map<string, SessionRecord>();
 const regEmailOtps = new Map<string, OtpRecord>();
-const regVerifiedEmails = new Map<string, { email: string; expiresAt: number }>();
+const regPhoneOtps = new Map<string, OtpRecord & { channel: PhoneOtpDeliveryChannel }>();
+const regMissedCallOtps = new Map<
+  string,
+  OtpRecord & { digitsLength: number; maskedCallerPrefix: string }
+>();
+const regReverseSessions = new Map<
+  string,
+  {
+    phone: string;
+    channel: ReverseOtpChannel;
+    code: string;
+    codeHash: string;
+    status: 'pending' | 'verified';
+    expiresAt: number;
+  }
+>();
+const regReverseCodeIndex = new Map<string, string>();
+const regVerifiedEmails = new Map<
+  string,
+  {
+    contactType: 'email' | 'phone';
+    email?: string;
+    phone?: string;
+    channel?: PhoneChannel;
+    recoveryPhraseWords: string[];
+    recoveryChallengeIndices: number[];
+    expiresAt: number;
+  }
+>();
 const loginOtps = new Map<string, OtpRecord>();
 const mfaChallenges = new Map<string, MfaChallengeRecord>();
 const pendingTotpSetups = new Map<string, { secret: string; expiresAt: number }>();
+const pendingRecoveryEmailSetups = new Map<
+  string,
+  { email: string; codeHash: string; attempts: number; expiresAt: number }
+>();
+const pendingRecoveryPhraseSetups = new Map<
+  string,
+  { words: string[]; challengeIndices: number[]; expiresAt: number }
+>();
+const pendingWebAuthnChallenges = new Map<
+  string,
+  {
+    kind: 'register' | 'login' | 'mfa';
+    challenge: string;
+    rpId: string;
+    origin: string;
+    userId: string | null;
+    mfaChallengeToken?: string;
+    expiresAt: number;
+  }
+>();
 const pendingPhoneSetups = new Map<
   string,
   { phone: string; channel: PhoneChannel; codeHash: string; expiresAt: number }
@@ -419,11 +502,14 @@ function checkRateLimitLocal(key: string, max: number, windowMs: number): boolea
 function findUserByIdentifier(raw: string): UserRecord | undefined {
   const clean = raw.trim().replace(/^@+/, '').toLowerCase();
   if (!clean) return undefined;
+  const phoneCheck = validatePhoneNumber(raw);
+  const normalizedPhone = phoneCheck.valid ? phoneCheck.normalized : null;
   for (const user of usersById.values()) {
     if (
       user.username === clean ||
       user.vzMail === clean ||
-      user.primaryEmail === clean
+      user.primaryEmail === clean ||
+      (normalizedPhone && user.phoneVerified && user.phoneNumber === normalizedPhone)
     ) {
       return user;
     }
@@ -437,7 +523,9 @@ function getEnabled2faMethods(user: UserRecord): TwoFactorMethodType[] {
   if (user.recoveryEmail && user.recoveryEmailVerified) list.push('recovery_email');
   if (user.recoveryPhraseEnabled && user.recoveryPhraseWords) list.push('recovery_phrase');
   if (user.passkeys.length > 0) list.push('passkey');
-  if (user.phoneVerified && user.phoneNumber) list.push('phone_otp');
+  if (user.phoneVerified && user.phoneNumber && user.phone2faEnabled !== false) {
+    list.push('phone_otp');
+  }
   return list;
 }
 
@@ -470,7 +558,12 @@ function serializeUserPublic(user: UserRecord) {
     phoneVerified: user.phoneVerified,
     totpEnabled: user.totpEnabled,
     recoveryPhraseEnabled: user.recoveryPhraseEnabled,
-    passkeys: user.passkeys,
+    passkeys: user.passkeys.map((p) => ({
+      id: p.id,
+      label: p.label,
+      credentialId: p.credentialId,
+      createdAt: p.createdAt,
+    })),
     enabled2faMethods: getEnabled2faMethods(user),
     socialProviders: user.socialProviders,
     createdAt: user.createdAt,
@@ -549,7 +642,14 @@ function verifyCsrfGuard(req: Request): boolean {
 async function createServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '64kb' }));
+  app.use(
+    express.json({
+      limit: '64kb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
   app.use(express.urlencoded({ extended: false }));
 
   // Global security & noindex headers
@@ -635,11 +735,18 @@ async function createServer() {
   // ==========================================================================
   app.get('/api/auth/social/config', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(
-      getSocialConfigStatus(process.env as SocialEnvSource, {
+    const envSource = process.env as SocialEnvSource;
+    res.json({
+      ...getSocialConfigStatus(envSource, {
         allowLocalSimulation: !IS_PROD,
-      })
-    );
+      }),
+      phoneVerification: getPhoneVerificationMethodsConfig(envSource, {
+        allowLocalSimulation: !IS_PROD,
+      }),
+      isLocalDev: !IS_PROD,
+      turnstileSiteKey: (process.env.VITE_TURNSTILE_SITE_KEY || '').trim(),
+      turnstileRequired: Boolean(process.env.TURNSTILE_SECRET_KEY),
+    });
   });
 
   function upsertLocalSocialUser(params: {
@@ -1079,11 +1186,32 @@ async function createServer() {
     });
   });
 
-  app.post('/api/auth/register/email-otp/send', (req, res) => {
-    const { email } = req.body as { email?: string };
+  app.post('/api/auth/register/email-otp/send', async (req, res) => {
+    const { email, turnstileToken } = req.body as { email?: string; turnstileToken?: string };
     const check = isValidExternalEmail(email);
     if (!check.valid) {
       return res.status(400).json({ ok: false, error: check.reason });
+    }
+    if (process.env.TURNSTILE_SECRET_KEY) {
+      if (!turnstileToken) {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
+      try {
+        const form = new URLSearchParams();
+        form.set('secret', process.env.TURNSTILE_SECRET_KEY);
+        form.set('response', turnstileToken);
+        if (req.ip) form.set('remoteip', req.ip);
+        const verifyResp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          method: 'POST',
+          body: form,
+        });
+        const verifyData = (await verifyResp.json()) as { success?: boolean };
+        if (!verifyData.success) {
+          return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+        }
+      } catch {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
     }
     const ip = req.ip || 'local';
     if (!checkRateLimitLocal(`reg_otp:${ip}:${check.normalized}`, 10, 600_000)) {
@@ -1130,21 +1258,574 @@ async function createServer() {
 
     regEmailOtps.delete(check.normalized);
     const token = crypto.randomBytes(24).toString('base64url');
+    const suggestedPhrase = generateRecoveryPhrase();
+    const recoveryChallengeIndices = pickRecoveryChallengeIndices(3);
     regVerifiedEmails.set(token, {
+      contactType: 'email',
       email: check.normalized,
+      recoveryPhraseWords: suggestedPhrase,
+      recoveryChallengeIndices,
       expiresAt: Date.now() + 30 * 60 * 1000,
     });
 
-    const suggestedPhrase = generateRecoveryPhrase();
     return res.json({
       ok: true,
+      verificationToken: token,
       emailVerificationToken: token,
+      contactType: 'email',
       recoveryPhrasePreview: suggestedPhrase,
+      recoveryChallengeIndices,
     });
+  });
+
+  app.post('/api/auth/register/phone-otp/send', async (req, res) => {
+    const { phone, channel, turnstileToken } = req.body as {
+      phone?: string;
+      channel?: PhoneOtpDeliveryChannel;
+      turnstileToken?: string;
+    };
+    const phoneCheck = validatePhoneNumber(phone ?? '');
+    if (!phoneCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
+    }
+    const phoneVerifConfig = getPhoneVerificationMethodsConfig(process.env as SocialEnvSource, {
+      allowLocalSimulation: !IS_PROD,
+    });
+    if (!phoneVerifConfig.otp.anyEnabled) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    const activeChannels = getActiveOtpDeliveryChannels(phoneVerifConfig);
+    let chosenChannel: PhoneOtpDeliveryChannel;
+    if (
+      channel === 'whatsapp' ||
+      channel === 'telegram' ||
+      channel === 'sms' ||
+      channel === 'voice_call'
+    ) {
+      const enabled =
+        channel === 'voice_call'
+          ? phoneVerifConfig.otp.voiceCall
+          : phoneVerifConfig.otp[channel];
+      if (!enabled) {
+        return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+      }
+      chosenChannel = channel;
+    } else {
+      chosenChannel = activeChannels[0];
+    }
+
+    if (process.env.TURNSTILE_SECRET_KEY) {
+      if (!turnstileToken) {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
+      try {
+        const form = new URLSearchParams();
+        form.set('secret', process.env.TURNSTILE_SECRET_KEY);
+        form.set('response', turnstileToken);
+        if (req.ip) form.set('remoteip', req.ip);
+        const verifyResp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          method: 'POST',
+          body: form,
+        });
+        const verifyData = (await verifyResp.json()) as { success?: boolean };
+        if (!verifyData.success) {
+          return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+        }
+      } catch {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
+    }
+
+    const ip = req.ip || 'local';
+    if (
+      !checkRateLimitLocal(`reg_phone_otp:${ip}:${phoneCheck.normalized}`, 10, 600_000) ||
+      !checkRateLimitLocal(`reg_phone_otp_num:${phoneCheck.normalized}`, 10, 600_000)
+    ) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+
+    const exists = Array.from(usersById.values()).some(
+      (u) => u.phoneVerified && u.phoneNumber === phoneCheck.normalized
+    );
+    if (exists) {
+      return res.status(409).json({ ok: false, error: 'PHONE_ALREADY_REGISTERED' });
+    }
+
+    const code = generateOtp6();
+    regPhoneOtps.set(phoneCheck.normalized, {
+      codeHash: sha256(code),
+      channel: chosenChannel,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      attempts: 0,
+    });
+
+    return res.json({
+      ok: true,
+      phone: phoneCheck.normalized,
+      channel: chosenChannel,
+      ...(!IS_PROD && phoneVerifConfig.simulationMode ? { previewCode: code } : {}),
+    });
+  });
+
+  app.post('/api/auth/register/phone-otp/verify', (req, res) => {
+    const { phone, code } = req.body as { phone?: string; code?: string };
+    const phoneCheck = validatePhoneNumber(phone ?? '');
+    if (!phoneCheck.valid || !code?.trim()) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+    const rec = regPhoneOtps.get(phoneCheck.normalized);
+    if (!rec || rec.expiresAt < Date.now()) {
+      regPhoneOtps.delete(phoneCheck.normalized);
+      return res.status(400).json({ ok: false, error: 'CODE_EXPIRED' });
+    }
+    if (rec.attempts >= 5) {
+      regPhoneOtps.delete(phoneCheck.normalized);
+      return res.status(429).json({ ok: false, error: 'TOO_MANY_ATTEMPTS' });
+    }
+    if (!constantTimeEqualString(sha256(code.trim()), rec.codeHash)) {
+      rec.attempts += 1;
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+
+    regPhoneOtps.delete(phoneCheck.normalized);
+    const token = crypto.randomBytes(24).toString('base64url');
+    const suggestedPhrase = generateRecoveryPhrase();
+    const recoveryChallengeIndices = pickRecoveryChallengeIndices(3);
+    const storedChannel: PhoneChannel =
+      rec.channel === 'whatsapp' || rec.channel === 'telegram' || rec.channel === 'sms'
+        ? rec.channel
+        : 'sms';
+    regVerifiedEmails.set(token, {
+      contactType: 'phone',
+      phone: phoneCheck.normalized,
+      channel: storedChannel,
+      recoveryPhraseWords: suggestedPhrase,
+      recoveryChallengeIndices,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+    });
+
+    return res.json({
+      ok: true,
+      verificationToken: token,
+      emailVerificationToken: token,
+      contactType: 'phone',
+      phone: phoneCheck.normalized,
+      channel: storedChannel,
+      recoveryPhrasePreview: suggestedPhrase,
+      recoveryChallengeIndices,
+    });
+  });
+
+  // Category 2: Missed Call / Flash Call Verification (`send` -> `verify`)
+  app.post('/api/auth/register/phone-missed-call/send', async (req, res) => {
+    const { phone, turnstileToken } = req.body as { phone?: string; turnstileToken?: string };
+    const phoneCheck = validatePhoneNumber(phone ?? '');
+    if (!phoneCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
+    }
+    const phoneVerifConfig = getPhoneVerificationMethodsConfig(process.env as SocialEnvSource, {
+      allowLocalSimulation: !IS_PROD,
+    });
+    if (!phoneVerifConfig.missedCall.enabled) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    if (process.env.TURNSTILE_SECRET_KEY) {
+      if (!turnstileToken) {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
+      try {
+        const form = new URLSearchParams();
+        form.set('secret', process.env.TURNSTILE_SECRET_KEY);
+        form.set('response', turnstileToken);
+        if (req.ip) form.set('remoteip', req.ip);
+        const verifyResp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          method: 'POST',
+          body: form,
+        });
+        const verifyData = (await verifyResp.json()) as { success?: boolean };
+        if (!verifyData.success) {
+          return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+        }
+      } catch {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
+    }
+
+    const ip = req.ip || 'local';
+    if (
+      !checkRateLimitLocal(`reg_missed_call:${ip}:${phoneCheck.normalized}`, 10, 600_000) ||
+      !checkRateLimitLocal(`reg_missed_call_num:${phoneCheck.normalized}`, 10, 600_000)
+    ) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+    const exists = Array.from(usersById.values()).some(
+      (u) => u.phoneVerified && u.phoneNumber === phoneCheck.normalized
+    );
+    if (exists) {
+      return res.status(409).json({ ok: false, error: 'PHONE_ALREADY_REGISTERED' });
+    }
+
+    const last4 = String(crypto.randomInt(1000, 10_000));
+    const maskedCallerPrefix = '+62215098••••';
+    regMissedCallOtps.set(phoneCheck.normalized, {
+      codeHash: sha256(last4),
+      digitsLength: 4,
+      maskedCallerPrefix,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      attempts: 0,
+    });
+
+    return res.json({
+      ok: true,
+      phone: phoneCheck.normalized,
+      digitsLength: 4,
+      maskedCallerPrefix,
+      ...(!IS_PROD && phoneVerifConfig.simulationMode
+        ? { previewCallerId: `+62215098${last4}`, previewCode: last4 }
+        : {}),
+    });
+  });
+
+  app.post('/api/auth/register/phone-missed-call/verify', (req, res) => {
+    const { phone, code } = req.body as { phone?: string; code?: string };
+    const phoneCheck = validatePhoneNumber(phone ?? '');
+    const cleanDigits = (code ?? '').replace(/[^0-9]/g, '');
+    if (!phoneCheck.valid || cleanDigits.length < 4 || cleanDigits.length > 6) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+    const rec = regMissedCallOtps.get(phoneCheck.normalized);
+    if (!rec || rec.expiresAt < Date.now()) {
+      regMissedCallOtps.delete(phoneCheck.normalized);
+      return res.status(400).json({ ok: false, error: 'CODE_EXPIRED' });
+    }
+    if (rec.attempts >= 5) {
+      regMissedCallOtps.delete(phoneCheck.normalized);
+      return res.status(429).json({ ok: false, error: 'TOO_MANY_ATTEMPTS' });
+    }
+    if (!constantTimeEqualString(sha256(cleanDigits), rec.codeHash)) {
+      rec.attempts += 1;
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+
+    regMissedCallOtps.delete(phoneCheck.normalized);
+    const token = crypto.randomBytes(24).toString('base64url');
+    const suggestedPhrase = generateRecoveryPhrase();
+    const recoveryChallengeIndices = pickRecoveryChallengeIndices(3);
+    regVerifiedEmails.set(token, {
+      contactType: 'phone',
+      phone: phoneCheck.normalized,
+      channel: 'sms',
+      recoveryPhraseWords: suggestedPhrase,
+      recoveryChallengeIndices,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+    });
+
+    return res.json({
+      ok: true,
+      verificationToken: token,
+      emailVerificationToken: token,
+      contactType: 'phone',
+      phone: phoneCheck.normalized,
+      channel: 'sms',
+      recoveryPhrasePreview: suggestedPhrase,
+      recoveryChallengeIndices,
+    });
+  });
+
+  // Category 3: Reverse OTP / User-Initiated Text Verification (`start` -> webhook -> `status`)
+  app.post('/api/auth/register/phone-reverse/start', async (req, res) => {
+    const { phone, channel, turnstileToken } = req.body as {
+      phone?: string;
+      channel?: ReverseOtpChannel;
+      turnstileToken?: string;
+    };
+    const phoneCheck = validatePhoneNumber(phone ?? '');
+    if (!phoneCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
+    }
+    const phoneVerifConfig = getPhoneVerificationMethodsConfig(process.env as SocialEnvSource, {
+      allowLocalSimulation: !IS_PROD,
+    });
+    if (!phoneVerifConfig.reverseOtp.anyEnabled) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    const activeChannels = getActiveReverseOtpChannels(phoneVerifConfig);
+    let chosenChannel: ReverseOtpChannel;
+    if (channel === 'whatsapp' || channel === 'telegram' || channel === 'sms') {
+      if (!phoneVerifConfig.reverseOtp[channel]) {
+        return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+      }
+      chosenChannel = channel;
+    } else {
+      chosenChannel = activeChannels[0];
+    }
+
+    if (process.env.TURNSTILE_SECRET_KEY) {
+      if (!turnstileToken) {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
+      try {
+        const form = new URLSearchParams();
+        form.set('secret', process.env.TURNSTILE_SECRET_KEY);
+        form.set('response', turnstileToken);
+        if (req.ip) form.set('remoteip', req.ip);
+        const verifyResp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          method: 'POST',
+          body: form,
+        });
+        const verifyData = (await verifyResp.json()) as { success?: boolean };
+        if (!verifyData.success) {
+          return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+        }
+      } catch {
+        return res.status(403).json({ ok: false, error: 'BOT_CHECK_FAILED' });
+      }
+    }
+
+    const ip = req.ip || 'local';
+    if (
+      !checkRateLimitLocal(`reg_reverse:${ip}:${phoneCheck.normalized}`, 10, 600_000) ||
+      !checkRateLimitLocal(`reg_reverse_num:${phoneCheck.normalized}`, 10, 600_000)
+    ) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+    const exists = Array.from(usersById.values()).some(
+      (u) => u.phoneVerified && u.phoneNumber === phoneCheck.normalized
+    );
+    if (exists) {
+      return res.status(409).json({ ok: false, error: 'PHONE_ALREADY_REGISTERED' });
+    }
+
+    const destination =
+      chosenChannel === 'whatsapp'
+        ? (process.env.WHATSAPP_REVERSE_NUMBER || (!IS_PROD ? '+6281100008899' : '')).trim()
+        : chosenChannel === 'telegram'
+          ? (process.env.TELEGRAM_BOT_USERNAME || (!IS_PROD ? 'vzaccounts_bot' : ''))
+              .trim()
+              .replace(/^@+/, '')
+          : (process.env.SMS_REVERSE_NUMBER || (!IS_PROD ? '+6281100008899' : '')).trim();
+    if (!destination) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+
+    const sessionId = crypto.randomBytes(18).toString('base64url');
+    const code = `VZ-${generateOtp6()}`;
+    const codeHash = sha256(code);
+    const deepLink = buildReverseOtpDeepLink(chosenChannel, destination, code);
+    regReverseSessions.set(sessionId, {
+      phone: phoneCheck.normalized,
+      channel: chosenChannel,
+      code,
+      codeHash,
+      status: 'pending',
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    regReverseCodeIndex.set(codeHash, sessionId);
+
+    return res.json({
+      ok: true,
+      sessionId,
+      code,
+      channel: chosenChannel,
+      destination: chosenChannel === 'telegram' ? `@${destination}` : destination,
+      deepLink,
+      expiresInSeconds: 600,
+      ...(!IS_PROD && phoneVerifConfig.simulationMode ? { simulationMode: true } : {}),
+    });
+  });
+
+  app.post('/api/auth/register/phone-reverse/status', (req, res) => {
+    const { sessionId } = req.body as { sessionId?: string };
+    const cleanId = (sessionId ?? '').trim();
+    if (!cleanId) {
+      return res.status(400).json({ ok: false, error: 'REVERSE_OTP_EXPIRED' });
+    }
+    const sess = regReverseSessions.get(cleanId);
+    if (!sess || sess.expiresAt < Date.now()) {
+      if (sess) {
+        regReverseCodeIndex.delete(sess.codeHash);
+        regReverseSessions.delete(cleanId);
+      }
+      return res.status(404).json({ ok: false, error: 'REVERSE_OTP_EXPIRED' });
+    }
+    if (sess.status !== 'verified') {
+      return res.json({ ok: true, status: 'pending' });
+    }
+
+    regReverseSessions.delete(cleanId);
+    regReverseCodeIndex.delete(sess.codeHash);
+    const token = crypto.randomBytes(24).toString('base64url');
+    const suggestedPhrase = generateRecoveryPhrase();
+    const recoveryChallengeIndices = pickRecoveryChallengeIndices(3);
+    regVerifiedEmails.set(token, {
+      contactType: 'phone',
+      phone: sess.phone,
+      channel: sess.channel,
+      recoveryPhraseWords: suggestedPhrase,
+      recoveryChallengeIndices,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+    });
+
+    return res.json({
+      ok: true,
+      status: 'verified',
+      verificationToken: token,
+      emailVerificationToken: token,
+      contactType: 'phone',
+      phone: sess.phone,
+      channel: sess.channel,
+      recoveryPhrasePreview: suggestedPhrase,
+      recoveryChallengeIndices,
+    });
+  });
+
+  // Local dev ONLY simulation trigger for Reverse OTP (never enabled in production)
+  if (!IS_PROD) {
+    app.post('/api/auth/register/phone-reverse/simulate', (req, res) => {
+      const phoneVerifConfig = getPhoneVerificationMethodsConfig(process.env as SocialEnvSource, {
+        allowLocalSimulation: true,
+      });
+      if (!phoneVerifConfig.simulationMode) {
+        return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      }
+      const { sessionId } = req.body as { sessionId?: string };
+      const sess = regReverseSessions.get((sessionId ?? '').trim());
+      if (!sess || sess.expiresAt < Date.now()) {
+        return res.status(404).json({ ok: false, error: 'REVERSE_OTP_EXPIRED' });
+      }
+      sess.status = 'verified';
+      return res.json({ ok: true, status: 'verified' });
+    });
+  }
+
+  // Inbound Webhooks for Reverse OTP (mirrors production Cloudflare Worker)
+  app.get('/api/webhooks/phone-verify/whatsapp', (req, res) => {
+    const mode = String(req.query['hub.mode'] ?? '');
+    const token = String(req.query['hub.verify_token'] ?? '');
+    const challenge = String(req.query['hub.challenge'] ?? '');
+    const expected = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+    if (
+      mode === 'subscribe' &&
+      expected &&
+      constantTimeEqualString(token, expected) &&
+      /^[a-zA-Z0-9._-]{1,128}$/.test(challenge)
+    ) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      return res.status(200).send(challenge);
+    }
+    return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+  });
+
+  app.post('/api/webhooks/phone-verify/whatsapp', async (req, res) => {
+    const appSecret = (process.env.WHATSAPP_APP_SECRET || '').trim();
+    const sharedSecret = (process.env.REVERSE_OTP_WEBHOOK_SECRET || '').trim();
+    if (!appSecret && !sharedSecret) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
+    if (appSecret) {
+      const sigHeader = String(req.headers['x-hub-signature-256'] ?? '').trim();
+      const expectedHex = await computeHmacSha256Hex(appSecret, rawBody);
+      if (!constantTimeEqualString(sigHeader, `sha256=${expectedHex}`)) {
+        return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      }
+    } else {
+      const auth = String(req.headers.authorization ?? '');
+      const provided = auth.startsWith('Bearer ')
+        ? auth.slice(7).trim()
+        : String(req.headers['x-webhook-secret'] ?? '').trim();
+      if (!provided || !constantTimeEqualString(provided, sharedSecret)) {
+        return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      }
+    }
+    const entries = Array.isArray((req.body as { entry?: unknown[] })?.entry)
+      ? ((req.body as { entry: unknown[] }).entry)
+      : [];
+    let verifiedCount = 0;
+    for (const entry of entries) {
+      const changes = Array.isArray((entry as { changes?: unknown[] }).changes)
+        ? ((entry as { changes: unknown[] }).changes)
+        : [];
+      for (const change of changes) {
+        const val = (change as { value?: { messages?: Array<{ from?: string; text?: { body?: string } }> } }).value;
+        const messages = Array.isArray(val?.messages) ? val.messages : [];
+        for (const msg of messages) {
+          const code = extractReverseOtpCode(msg.text?.body);
+          const sender = validatePhoneNumber(msg.from ?? '');
+          if (!code || !sender.valid) continue;
+          const sessId = regReverseCodeIndex.get(sha256(code));
+          const sess = sessId ? regReverseSessions.get(sessId) : undefined;
+          if (!sess || sess.channel !== 'whatsapp' || sess.phone !== sender.normalized) continue;
+          sess.status = 'verified';
+          verifiedCount += 1;
+        }
+      }
+    }
+    return res.json({ ok: true, verified: verifiedCount });
+  });
+
+  app.post('/api/webhooks/phone-verify/telegram', (req, res) => {
+    const expectedSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+    if (!expectedSecret) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    const headerSecret = String(req.headers['x-telegram-bot-api-secret-token'] ?? '').trim();
+    if (!headerSecret || !constantTimeEqualString(headerSecret, expectedSecret)) {
+      return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    }
+    const msg = (req.body as {
+      message?: { text?: string; contact?: { phone_number?: string; user_id?: number }; from?: { id?: number } };
+    })?.message;
+    const code = extractReverseOtpCode(msg?.text);
+    const contactPhone = msg?.contact?.phone_number ? validatePhoneNumber(msg.contact.phone_number) : null;
+    if (code && contactPhone?.valid && msg?.contact?.user_id === msg?.from?.id) {
+      const sessId = regReverseCodeIndex.get(sha256(code));
+      const sess = sessId ? regReverseSessions.get(sessId) : undefined;
+      if (sess && sess.channel === 'telegram' && sess.phone === contactPhone.normalized) {
+        sess.status = 'verified';
+        return res.json({ ok: true, verified: true });
+      }
+    }
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/webhooks/phone-verify/sms', (req, res) => {
+    const expectedSecret = (process.env.REVERSE_OTP_WEBHOOK_SECRET || '').trim();
+    if (!expectedSecret) {
+      return res.status(503).json({ ok: false, error: 'CHANNEL_NOT_CONFIGURED' });
+    }
+    const auth = String(req.headers.authorization ?? '');
+    const provided = auth.startsWith('Bearer ')
+      ? auth.slice(7).trim()
+      : String(req.headers['x-webhook-secret'] ?? '').trim();
+    if (!provided || !constantTimeEqualString(provided, expectedSecret)) {
+      return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    }
+    const body = req.body as {
+      from?: string;
+      sender?: string;
+      phone?: string;
+      text?: string;
+      message?: string;
+      body?: string;
+    };
+    const sender = validatePhoneNumber(body.from || body.sender || body.phone || '');
+    const code = extractReverseOtpCode(body.text || body.message || body.body || '');
+    if (!sender.valid || !code) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+    const sessId = regReverseCodeIndex.get(sha256(code));
+    const sess = sessId ? regReverseSessions.get(sessId) : undefined;
+    if (!sess || sess.channel !== 'sms' || sess.phone !== sender.normalized) {
+      return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+    }
+    sess.status = 'verified';
+    return res.json({ ok: true, verified: true });
   });
 
   app.post('/api/auth/register/complete', (req, res) => {
     const body = req.body as {
+      verificationToken?: string;
       emailVerificationToken?: string;
       firstName?: string;
       middleName?: string;
@@ -1158,18 +1839,24 @@ async function createServer() {
       accountType?: AccountType;
       username?: string;
       password?: string;
-      recoveryPhraseWords?: string[];
       enableRecoveryPhrase?: boolean;
+      saveRecoveryPhrase?: boolean;
+      recoveryPhraseAnswers?: Array<{ index: number; word: string }>;
       activateVzMail?: boolean;
       vzMailConsentAccepted?: boolean;
     };
 
-    if (!body.emailVerificationToken) {
-      return res.status(400).json({ ok: false, error: 'EMAIL_NOT_VERIFIED' });
+    const verificationToken = (body.verificationToken || body.emailVerificationToken || '').trim();
+    if (!verificationToken) {
+      return res.status(400).json({ ok: false, error: 'CONTACT_NOT_VERIFIED' });
     }
-    const verified = regVerifiedEmails.get(body.emailVerificationToken);
+    const verified = regVerifiedEmails.get(verificationToken);
     if (!verified || verified.expiresAt < Date.now()) {
-      return res.status(400).json({ ok: false, error: 'EMAIL_VERIFICATION_EXPIRED' });
+      return res.status(400).json({ ok: false, error: 'CONTACT_VERIFICATION_EXPIRED' });
+    }
+    const isPhoneVerifiedReg = verified.contactType === 'phone' && Boolean(verified.phone);
+    if (!isPhoneVerifiedReg && !verified.email) {
+      return res.status(400).json({ ok: false, error: 'CONTACT_VERIFICATION_EXPIRED' });
     }
 
     const firstName = (body.firstName ?? '').trim();
@@ -1193,8 +1880,18 @@ async function createServer() {
     if (retiredUsernames.has(usernameCheck.normalized)) {
       return res.status(409).json({ ok: false, error: 'USERNAME_RETIRED' });
     }
+    if (isPhoneVerifiedReg && verified.phone) {
+      const phoneTaken = Array.from(usersById.values()).some(
+        (u) => u.phoneVerified && u.phoneNumber === verified.phone
+      );
+      if (phoneTaken) {
+        return res.status(409).json({ ok: false, error: 'PHONE_ALREADY_REGISTERED' });
+      }
+    }
     const duplicate = Array.from(usersById.values()).some(
-      (u) => u.username === usernameCheck.normalized || u.primaryEmail === verified.email
+      (u) =>
+        u.username === usernameCheck.normalized ||
+        (!isPhoneVerifiedReg && verified.email && u.primaryEmail === verified.email)
     );
     if (duplicate) {
       return res.status(409).json({ ok: false, error: 'USERNAME_OR_EMAIL_TAKEN' });
@@ -1210,10 +1907,22 @@ async function createServer() {
       return res.status(400).json({ ok: false, error: 'WEAK_PASSWORD' });
     }
 
-    const phraseWords =
-      body.enableRecoveryPhrase && Array.isArray(body.recoveryPhraseWords) && body.recoveryPhraseWords.length === 12
-        ? body.recoveryPhraseWords.map((w) => w.trim().toLowerCase())
-        : null;
+    const enablePhrase = Boolean(body.enableRecoveryPhrase || body.saveRecoveryPhrase);
+    let phraseWords: string[] | null = null;
+    if (enablePhrase) {
+      const answers = Array.isArray(body.recoveryPhraseAnswers) ? body.recoveryPhraseAnswers : [];
+      const answeredIndices = new Set(answers.map((a) => a.index));
+      const allRequiredPresent = verified.recoveryChallengeIndices.every((idx) =>
+        answeredIndices.has(idx)
+      );
+      if (
+        !allRequiredPresent ||
+        !verifyRecoveryPhraseWords(verified.recoveryPhraseWords, answers)
+      ) {
+        return res.status(400).json({ ok: false, error: 'PHRASE_VERIFICATION_FAILED' });
+      }
+      phraseWords = verified.recoveryPhraseWords;
+    }
 
     const nowIso = new Date().toISOString();
     const user: UserRecord = {
@@ -1224,8 +1933,8 @@ async function createServer() {
       vzMailActivatedAt: activateVzMail ? nowIso : null,
       oneTimeUsernameEligible: !activateVzMail,
       oneTimeUsernameClaimedAt: null,
-      primaryEmail: verified.email,
-      primaryEmailVerified: true,
+      primaryEmail: isPhoneVerifiedReg ? usernameCheck.vzMail : verified.email!,
+      primaryEmailVerified: !isPhoneVerifiedReg,
       firstName: firstName.slice(0, 64),
       middleName: (body.middleName ?? '').trim().slice(0, 64),
       lastName: (body.lastName ?? '').trim().slice(0, 64),
@@ -1242,11 +1951,12 @@ async function createServer() {
           : 'personal',
       passwordHash: hashPasswordScrypt(body.password!),
       passwordEnabled: true,
-      recoveryEmail: verified.email,
+      recoveryEmail: isPhoneVerifiedReg ? null : verified.email!,
       recoveryEmailVerified: false, // Can be enabled as 2FA recovery email explicitly
-      phoneNumber: null,
-      phoneChannel: 'telegram',
-      phoneVerified: false,
+      phoneNumber: isPhoneVerifiedReg ? verified.phone! : null,
+      phoneChannel: isPhoneVerifiedReg && verified.channel ? verified.channel : 'telegram',
+      phoneVerified: isPhoneVerifiedReg,
+      phone2faEnabled: false,
       totpSecret: null,
       totpEnabled: false,
       recoveryPhraseWords: phraseWords,
@@ -1257,9 +1967,9 @@ async function createServer() {
     };
 
     usersById.set(user.id, user);
-    regVerifiedEmails.delete(body.emailVerificationToken);
+    regVerifiedEmails.delete(verificationToken);
 
-    const token = issueSession(res, user, ['pwd', 'email_verified']);
+    const token = issueSession(res, user, ['pwd', isPhoneVerifiedReg ? 'phone_verified' : 'email_verified']);
     return res.status(201).json({
       ok: true,
       token,
@@ -1409,32 +2119,103 @@ async function createServer() {
     });
   });
 
-  // Passwordless Passkey Login -> Skips 2FA
-  app.post('/api/auth/login/passkey', (req, res) => {
-    const { identifier, credentialId } = req.body as {
-      identifier?: string;
-      credentialId?: string;
-    };
-    const user = identifier
-      ? findUserByIdentifier(identifier)
-      : Array.from(usersById.values()).find((u) =>
-          credentialId ? u.passkeys.some((p) => p.credentialId === credentialId) : u.passkeys.length > 0
-        );
+  // Real WebAuthn Passkey Login (`options` -> `verify`) -> Skips 2FA
+  app.post('/api/auth/passkey/login/options', (req, res) => {
+    const { identifier } = (req.body ?? {}) as { identifier?: string };
+    let targetUserId: string | null = null;
+    let allowCredentialIds: string[] = [];
 
-    if (!user || user.passkeys.length === 0) {
+    if (identifier?.trim()) {
+      const user = findUserByIdentifier(identifier);
+      if (user) {
+        targetUserId = user.id;
+        allowCredentialIds = user.passkeys.map((p) => p.credentialId);
+        if (allowCredentialIds.length === 0) {
+          return res.status(404).json({ ok: false, error: 'PASSKEY_NOT_FOUND' });
+        }
+      }
+    }
+
+    const origin = getWebAuthnOrigin(req);
+    const rpId = new URL(origin).hostname;
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const challengeId = crypto.randomBytes(16).toString('base64url');
+    pendingWebAuthnChallenges.set(challengeId, {
+      kind: 'login',
+      challenge,
+      rpId,
+      origin,
+      userId: targetUserId,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+
+    return res.json({
+      ok: true,
+      challengeId,
+      challenge,
+      rpId,
+      allowCredentialIds,
+    });
+  });
+
+  app.post('/api/auth/passkey/login/verify', async (req, res) => {
+    const { challengeId, assertion } = req.body as {
+      challengeId?: string;
+      assertion?: WebAuthnAssertionPayload;
+    };
+    if (!challengeId || !assertion?.credentialId) {
+      return res.status(400).json({ ok: false, error: 'INVALID_WEBAUTHN_PAYLOAD' });
+    }
+    const ch = pendingWebAuthnChallenges.get(challengeId);
+    pendingWebAuthnChallenges.delete(challengeId);
+    if (!ch || ch.kind !== 'login' || ch.expiresAt < Date.now()) {
+      return res.status(400).json({ ok: false, error: 'CHALLENGE_EXPIRED' });
+    }
+
+    let matchedUser: UserRecord | undefined;
+    let matchedPasskey: PasskeyRecord | undefined;
+    for (const u of usersById.values()) {
+      const found = u.passkeys.find((p) => p.credentialId === assertion.credentialId);
+      if (found) {
+        matchedUser = u;
+        matchedPasskey = found;
+        break;
+      }
+    }
+    if (!matchedUser || !matchedPasskey) {
       return res.status(404).json({ ok: false, error: 'PASSKEY_NOT_FOUND' });
     }
-    const token = issueSession(res, user, ['passkey', 'pwdless']);
+    if (ch.userId && ch.userId !== matchedUser.id) {
+      return res.status(403).json({ ok: false, error: 'PASSKEY_NOT_FOUND' });
+    }
+
+    const verified = await verifyWebAuthnAssertion({
+      payload: assertion,
+      expectedChallenge: ch.challenge,
+      expectedOrigin: ch.origin,
+      expectedRpId: ch.rpId,
+      storedPublicKeyJwk: matchedPasskey.publicKeyJwk,
+      storedSignCount: matchedPasskey.signCount,
+    });
+    if (!verified.ok) {
+      return res.status(401).json({ ok: false, error: verified.error });
+    }
+
+    matchedPasskey.signCount = verified.signCount;
+    const token = issueSession(res, matchedUser, ['passkey', 'pwdless']);
     return res.json({
       ok: true,
       requires2fa: false,
       token,
-      user: serializeUserPublic(user),
+      user: serializeUserPublic(matchedUser),
     });
   });
 
-  // Social Login preview fallback (all 13 external providers + Auth0)
+  // Social Login preview fallback (STRICTLY local dev only — disabled in production!)
   app.post('/api/auth/login/social', (req, res) => {
+    if (IS_PROD) {
+      return res.status(403).json({ ok: false, error: 'PROVIDER_NOT_CONFIGURED' });
+    }
     const { provider, email, fullName } = req.body as {
       provider?: string;
       email?: string;
@@ -1464,6 +2245,40 @@ async function createServer() {
   // ==========================================================================
   // 2FA Verification Endpoints (All 5 Methods!)
   // ==========================================================================
+  app.post('/api/auth/2fa/passkey/options', (req, res) => {
+    const { challengeToken } = req.body as { challengeToken?: string };
+    if (!challengeToken) return res.status(400).json({ ok: false, error: 'CHALLENGE_EXPIRED' });
+    const challenge = mfaChallenges.get(challengeToken);
+    if (!challenge || challenge.expiresAt < Date.now()) {
+      return res.status(400).json({ ok: false, error: 'CHALLENGE_EXPIRED' });
+    }
+    const user = usersById.get(challenge.userId);
+    if (!user || user.passkeys.length === 0) {
+      return res.status(404).json({ ok: false, error: 'PASSKEY_NOT_FOUND' });
+    }
+
+    const origin = getWebAuthnOrigin(req);
+    const rpId = new URL(origin).hostname;
+    const webauthnChallenge = crypto.randomBytes(32).toString('base64url');
+    const challengeId = crypto.randomBytes(16).toString('base64url');
+    pendingWebAuthnChallenges.set(challengeId, {
+      kind: 'mfa',
+      challenge: webauthnChallenge,
+      rpId,
+      origin,
+      userId: user.id,
+      mfaChallengeToken: challengeToken,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    return res.json({
+      ok: true,
+      challengeId,
+      challenge: webauthnChallenge,
+      rpId,
+      allowCredentialIds: user.passkeys.map((p) => p.credentialId),
+    });
+  });
+
   app.post('/api/auth/2fa/send-otp', (req, res) => {
     const { challengeToken, method, phoneChannel } = req.body as {
       challengeToken?: string;
@@ -1499,12 +2314,15 @@ async function createServer() {
   });
 
   app.post('/api/auth/2fa/verify', async (req, res) => {
-    const { challengeToken, method, code, phraseAnswers } = req.body as {
-      challengeToken?: string;
-      method?: TwoFactorMethodType;
-      code?: string;
-      phraseAnswers?: Array<{ index: number; word: string }>;
-    };
+    const { challengeToken, method, code, phraseAnswers, passkeyChallengeId, passkeyAssertion } =
+      req.body as {
+        challengeToken?: string;
+        method?: TwoFactorMethodType;
+        code?: string;
+        phraseAnswers?: Array<{ index: number; word: string }>;
+        passkeyChallengeId?: string;
+        passkeyAssertion?: WebAuthnAssertionPayload;
+      };
     if (!challengeToken || !method) {
       return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
     }
@@ -1521,6 +2339,7 @@ async function createServer() {
     if (!user) return res.status(404).json({ ok: false, error: 'ACCOUNT_NOT_FOUND' });
 
     let verified = false;
+    let errorCode = 'INVALID_CODE';
     if (method === 'totp') {
       if (user.totpSecret && code) {
         verified = await verifyTotpCode(user.totpSecret, code);
@@ -1534,15 +2353,51 @@ async function createServer() {
       }
     } else if (method === 'recovery_phrase') {
       if (user.recoveryPhraseWords && Array.isArray(phraseAnswers)) {
-        verified = verifyRecoveryPhraseWords(user.recoveryPhraseWords, phraseAnswers);
+        const answered = new Set(phraseAnswers.map((a) => a.index));
+        const hasAll = challenge.phraseIndices.every((idx) => answered.has(idx));
+        verified = hasAll && verifyRecoveryPhraseWords(user.recoveryPhraseWords, phraseAnswers);
       }
     } else if (method === 'passkey') {
-      verified = user.passkeys.length > 0;
+      if (!passkeyChallengeId || !passkeyAssertion?.credentialId) {
+        errorCode = 'INVALID_WEBAUTHN_PAYLOAD';
+      } else {
+        const ch = pendingWebAuthnChallenges.get(passkeyChallengeId);
+        pendingWebAuthnChallenges.delete(passkeyChallengeId);
+        if (
+          !ch ||
+          ch.kind !== 'mfa' ||
+          ch.expiresAt < Date.now() ||
+          ch.userId !== user.id ||
+          ch.mfaChallengeToken !== challengeToken
+        ) {
+          errorCode = 'CHALLENGE_EXPIRED';
+        } else {
+          const pk = user.passkeys.find((p) => p.credentialId === passkeyAssertion.credentialId);
+          if (!pk) {
+            errorCode = 'PASSKEY_NOT_FOUND';
+          } else {
+            const check = await verifyWebAuthnAssertion({
+              payload: passkeyAssertion,
+              expectedChallenge: ch.challenge,
+              expectedOrigin: ch.origin,
+              expectedRpId: ch.rpId,
+              storedPublicKeyJwk: pk.publicKeyJwk,
+              storedSignCount: pk.signCount,
+            });
+            if (check.ok) {
+              pk.signCount = check.signCount;
+              verified = true;
+            } else {
+              errorCode = check.error;
+            }
+          }
+        }
+      }
     }
 
     if (!verified) {
       challenge.attempts += 1;
-      return res.status(401).json({ ok: false, error: 'INVALID_CODE' });
+      return res.status(401).json({ ok: false, error: errorCode });
     }
 
     mfaChallenges.delete(challengeToken);
@@ -1768,7 +2623,12 @@ async function createServer() {
     if (typeof enabled !== 'boolean') {
       return res.status(400).json({ ok: false, error: 'INVALID_REQUEST' });
     }
-    if (!enabled && !auth.user.primaryEmailVerified && auth.user.passkeys.length === 0) {
+    if (
+      !enabled &&
+      !auth.user.primaryEmailVerified &&
+      !auth.user.phoneVerified &&
+      auth.user.passkeys.length === 0
+    ) {
       return res.status(400).json({ ok: false, error: 'NEED_ALTERNATIVE_SIGNIN' });
     }
     auth.user.passwordEnabled = enabled;
@@ -1828,49 +2688,187 @@ async function createServer() {
     if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     const auth = getAuthenticatedUser(req);
     if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
-    const { email, enabled } = req.body as { email?: string; enabled?: boolean };
+    const { email, enabled, action, code } = req.body as {
+      email?: string;
+      enabled?: boolean;
+      action?: 'send' | 'confirm';
+      code?: string;
+    };
     if (enabled === false) {
       auth.user.recoveryEmailVerified = false;
+      pendingRecoveryEmailSetups.delete(auth.user.id);
       return res.json({ ok: true, user: serializeUserPublic(auth.user) });
     }
+    if (action === 'confirm') {
+      const pending = pendingRecoveryEmailSetups.get(auth.user.id);
+      if (!pending || pending.expiresAt < Date.now()) {
+        pendingRecoveryEmailSetups.delete(auth.user.id);
+        return res.status(400).json({ ok: false, error: 'CODE_EXPIRED' });
+      }
+      if (pending.attempts >= 5) {
+        pendingRecoveryEmailSetups.delete(auth.user.id);
+        return res.status(429).json({ ok: false, error: 'TOO_MANY_ATTEMPTS' });
+      }
+      if (!code?.trim() || !constantTimeEqualString(sha256(code.trim()), pending.codeHash)) {
+        pending.attempts += 1;
+        return res.status(400).json({ ok: false, error: 'INVALID_CODE' });
+      }
+      pendingRecoveryEmailSetups.delete(auth.user.id);
+      auth.user.recoveryEmail = pending.email;
+      auth.user.recoveryEmailVerified = true;
+      return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+    }
+
     const target = email ? email.trim().toLowerCase() : auth.user.primaryEmail;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(target)) {
       return res.status(400).json({ ok: false, error: 'INVALID_EMAIL' });
     }
-    auth.user.recoveryEmail = target;
-    auth.user.recoveryEmailVerified = true;
-    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+    if (target === auth.user.primaryEmail.toLowerCase() && auth.user.primaryEmailVerified) {
+      auth.user.recoveryEmail = target;
+      auth.user.recoveryEmailVerified = true;
+      return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+    }
+
+    const otp = generateOtp6();
+    pendingRecoveryEmailSetups.set(auth.user.id, {
+      email: target,
+      codeHash: sha256(otp),
+      attempts: 0,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return res.json({
+      ok: true,
+      requiresVerification: true,
+      email: target,
+      ...(!IS_PROD && !HAS_OUTBOUND_MAIL ? { previewCode: otp } : {}),
+    });
   });
 
   app.post('/api/account/security/recovery-phrase', (req, res) => {
     if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     const auth = getAuthenticatedUser(req);
     if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
-    const { action } = req.body as { action?: 'generate' | 'disable' };
+    const { action, answers } = req.body as {
+      action?: 'begin' | 'confirm' | 'disable';
+      answers?: Array<{ index: number; word: string }>;
+    };
     if (action === 'disable') {
       auth.user.recoveryPhraseEnabled = false;
       auth.user.recoveryPhraseWords = null;
+      pendingRecoveryPhraseSetups.delete(auth.user.id);
       return res.json({ ok: true, user: serializeUserPublic(auth.user) });
     }
+    if (action === 'confirm') {
+      const pending = pendingRecoveryPhraseSetups.get(auth.user.id);
+      if (!pending || pending.expiresAt < Date.now()) {
+        pendingRecoveryPhraseSetups.delete(auth.user.id);
+        return res.status(400).json({ ok: false, error: 'SETUP_EXPIRED' });
+      }
+      const list = Array.isArray(answers) ? answers : [];
+      const answered = new Set(list.map((a) => a.index));
+      const allRequired = pending.challengeIndices.every((idx) => answered.has(idx));
+      if (!allRequired || !verifyRecoveryPhraseWords(pending.words, list)) {
+        return res.status(400).json({ ok: false, error: 'PHRASE_VERIFICATION_FAILED' });
+      }
+      auth.user.recoveryPhraseWords = pending.words;
+      auth.user.recoveryPhraseEnabled = true;
+      pendingRecoveryPhraseSetups.delete(auth.user.id);
+      return res.json({ ok: true, user: serializeUserPublic(auth.user) });
+    }
+
+    // Default: 'begin' — generate 12 words + 3 challenge indices, do NOT enable until confirmed
     const words = generateRecoveryPhrase();
-    auth.user.recoveryPhraseWords = words;
-    auth.user.recoveryPhraseEnabled = true;
-    return res.json({ ok: true, words, user: serializeUserPublic(auth.user) });
+    const challengeIndices = pickRecoveryChallengeIndices(3);
+    pendingRecoveryPhraseSetups.set(auth.user.id, {
+      words,
+      challengeIndices,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+    return res.json({ ok: true, words, challengeIndices });
   });
 
-  app.post('/api/account/security/passkey', (req, res) => {
+  // Real WebAuthn Passkey Registration (`options` -> `verify`)
+  app.post('/api/account/security/passkey/options', (req, res) => {
     if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     const auth = getAuthenticatedUser(req);
     if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
-    const { label, credentialId } = req.body as { label?: string; credentialId?: string };
+
+    const origin = getWebAuthnOrigin(req);
+    const rpId = new URL(origin).hostname;
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const challengeId = crypto.randomBytes(16).toString('base64url');
+    pendingWebAuthnChallenges.set(challengeId, {
+      kind: 'register',
+      challenge,
+      rpId,
+      origin,
+      userId: auth.user.id,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+
+    const fullName = [auth.user.firstName, auth.user.middleName, auth.user.lastName]
+      .filter(Boolean)
+      .join(' ');
+    return res.json({
+      ok: true,
+      challengeId,
+      challenge,
+      rp: { id: rpId, name: 'Akun VZ' },
+      user: {
+        id: auth.user.id,
+        name: auth.user.vzMail,
+        displayName: fullName || auth.user.username,
+      },
+      excludeCredentialIds: auth.user.passkeys.map((p) => p.credentialId),
+    });
+  });
+
+  app.post('/api/account/security/passkey/verify', async (req, res) => {
+    if (!verifyCsrfGuard(req)) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    const auth = getAuthenticatedUser(req);
+    if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+
+    const { challengeId, label, credential } = req.body as {
+      challengeId?: string;
+      label?: string;
+      credential?: WebAuthnRegistrationPayload;
+    };
+    if (!challengeId || !credential) {
+      return res.status(400).json({ ok: false, error: 'INVALID_WEBAUTHN_PAYLOAD' });
+    }
+    const ch = pendingWebAuthnChallenges.get(challengeId);
+    pendingWebAuthnChallenges.delete(challengeId);
+    if (!ch || ch.kind !== 'register' || ch.userId !== auth.user.id || ch.expiresAt < Date.now()) {
+      return res.status(400).json({ ok: false, error: 'SETUP_EXPIRED' });
+    }
+
+    const verified = await verifyWebAuthnRegistration({
+      payload: credential,
+      expectedChallenge: ch.challenge,
+      expectedOrigin: ch.origin,
+      expectedRpId: ch.rpId,
+    });
+    if (!verified.ok) {
+      return res.status(400).json({ ok: false, error: verified.error });
+    }
+
+    const alreadyExists = Array.from(usersById.values()).some((u) =>
+      u.passkeys.some((p) => p.credentialId === verified.credentialId)
+    );
+    if (alreadyExists) {
+      return res.status(409).json({ ok: false, error: 'PASSKEY_ALREADY_REGISTERED' });
+    }
+
     const record: PasskeyRecord = {
       id: `pk_${crypto.randomBytes(8).toString('base64url')}`,
       label: (label || 'Kunci Sandi Perangkat').trim().slice(0, 48),
-      credentialId: credentialId || `cred_${crypto.randomBytes(16).toString('base64url')}`,
+      credentialId: verified.credentialId,
+      publicKeyJwk: verified.publicKeyJwk,
+      signCount: verified.signCount,
       createdAt: new Date().toISOString(),
     };
     auth.user.passkeys.push(record);
-    return res.json({ ok: true, passkey: record, user: serializeUserPublic(auth.user) });
+    return res.json({ ok: true, user: serializeUserPublic(auth.user) });
   });
 
   app.delete('/api/account/security/passkey/:id', (req, res) => {
@@ -1920,6 +2918,7 @@ async function createServer() {
     auth.user.phoneNumber = pending.phone;
     auth.user.phoneChannel = pending.channel;
     auth.user.phoneVerified = true;
+    auth.user.phone2faEnabled = true;
     pendingPhoneSetups.delete(auth.user.id);
     return res.json({ ok: true, user: serializeUserPublic(auth.user) });
   });
@@ -1930,6 +2929,7 @@ async function createServer() {
     if (!auth) return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
     auth.user.phoneNumber = null;
     auth.user.phoneVerified = false;
+    auth.user.phone2faEnabled = false;
     return res.json({ ok: true, user: serializeUserPublic(auth.user) });
   });
 

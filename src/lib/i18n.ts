@@ -37,6 +37,7 @@ export interface Dictionary {
   loginSubtitle: string;
   loginSubtitleWithApp: (appName: string) => string;
   identifierLabel: string;
+  identifierLabelWithPhone: string;
   forgotEmail: string;
   guestNoticePrefix: string;
   guestNoticeLink: string;
@@ -110,9 +111,30 @@ export interface Dictionary {
   whyAskBirthdayPrivacyBody: string;
   signupVerifyEmailTitle: string;
   signupVerifyEmailSubtitle: string;
+  signupVerifyContactTitle: string;
+  signupVerifyContactSubtitle: string;
+  verifyTabEmail: string;
+  verifyTabPhone: string;
   existingEmailLabel: string;
   existingEmailHint: string;
+  existingPhoneLabel: string;
+  existingPhoneHint: string;
+  phoneChannelSelectLabel: string;
+  phoneCategoryLabel: string;
+  phoneCatOtp: string;
+  phoneCatMissedCall: string;
+  phoneCatReverseOtp: string;
+  phoneChannelVoiceCall: string;
+  sendMissedCallBtn: string;
+  missedCallSentBanner: (phone: string, digitsLength: number, maskedPrefix: string) => string;
+  missedCallDigitsLabel: (digitsLength: number) => string;
+  reverseOtpStartBtn: string;
+  reverseOtpChannelLabel: string;
+  reverseOtpInstructions: (code: string, destination: string, channelLabel: string) => string;
+  reverseOtpOpenAppBtn: (channelLabel: string) => string;
+  reverseOtpCheckStatusBtn: string;
   verifyEmailCodeSent: (email: string) => string;
+  verifyPhoneCodeSent: (phone: string, channelLabel: string) => string;
   signupUsernameTitle: string;
   signupUsernameSubtitle: string;
   chooseOwnUsername: string;
@@ -191,6 +213,7 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     loginSubtitle: 'Gunakan Akun VZ Anda',
     loginSubtitleWithApp: (appName) => `Lanjutkan ke ${appName}`,
     identifierLabel: 'Email atau nama pengguna',
+    identifierLabelWithPhone: 'Email, nomor telepon, atau nama pengguna',
     forgotEmail: 'Lupa email atau nama pengguna?',
     guestNoticePrefix: 'Bukan perangkat Anda? Gunakan mode pribadi untuk masuk dengan aman.',
     guestNoticeLink: 'Pelajari selengkapnya',
@@ -271,9 +294,34 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     signupVerifyEmailTitle: 'Gunakan email yang sudah Anda miliki',
     signupVerifyEmailSubtitle:
       'Verifikasi email aktif Anda terlebih dahulu untuk membuat Akun VZ dan mencadangkan nama pengguna Anda.',
+    signupVerifyContactTitle: 'Verifikasi email atau nomor telepon',
+    signupVerifyContactSubtitle:
+      'Pilih verifikasi melalui email aktif atau nomor telepon Anda untuk membuat Akun VZ dan mencadangkan nama pengguna Anda.',
+    verifyTabEmail: 'Email',
+    verifyTabPhone: 'Nomor Telepon',
     existingEmailLabel: 'Alamat email aktif Anda',
     existingEmailHint: 'Anda perlu mengonfirmasi bahwa email ini milik Anda',
+    existingPhoneLabel: 'Nomor telepon aktif Anda',
+    existingPhoneHint: 'Format Indonesia (08...) atau internasional (+62...)',
+    phoneChannelSelectLabel: 'Kirim kode verifikasi melalui:',
+    phoneCategoryLabel: 'Pilih metode verifikasi telepon:',
+    phoneCatOtp: 'Kode OTP',
+    phoneCatMissedCall: 'Missed Call',
+    phoneCatReverseOtp: 'Kirim Teks',
+    phoneChannelVoiceCall: 'Telepon Suara',
+    sendMissedCallBtn: 'Panggil (Missed Call)',
+    missedCallSentBanner: (phone, digitsLength, maskedPrefix) =>
+      `Kami melakukan panggilan missed call ke ${phone} dari ${maskedPrefix}. Tidak perlu diangkat — masukkan ${digitsLength} digit terakhir nomor pemanggil.`,
+    missedCallDigitsLabel: (digitsLength) => `Masukkan ${digitsLength} digit terakhir pemanggil`,
+    reverseOtpStartBtn: 'Buat kode verifikasi',
+    reverseOtpChannelLabel: 'Kirim teks verifikasi ke kami melalui:',
+    reverseOtpInstructions: (code, destination, channelLabel) =>
+      `Kirim pesan berisi kode ${code} ke ${destination} lewat ${channelLabel} menggunakan nomor telepon Anda, lalu ketuk tombol cek status di bawah.`,
+    reverseOtpOpenAppBtn: (channelLabel) => `Buka ${channelLabel} & Kirim Kode`,
+    reverseOtpCheckStatusBtn: 'Saya sudah kirim — Cek Verifikasi',
     verifyEmailCodeSent: (email) => `Kode verifikasi 6 digit telah dikirim ke ${email}.`,
+    verifyPhoneCodeSent: (phone, channelLabel) =>
+      `Kode verifikasi 6 digit telah dikirim ke ${phone} melalui ${channelLabel}.`,
     signupUsernameTitle: 'Pilih nama pengguna Anda',
     signupUsernameSubtitle:
       'Nama pengguna Anda otomatis mencadangkan alamat @imy.li agar tidak bisa dipakai orang lain.',
@@ -368,6 +416,7 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     loginSubtitle: 'Use your VZ Account',
     loginSubtitleWithApp: (appName) => `to continue to ${appName}`,
     identifierLabel: 'Email or username',
+    identifierLabelWithPhone: 'Email, phone number, or username',
     forgotEmail: 'Forgot email or username?',
     guestNoticePrefix: 'Not your device? Use a private window to sign in safely.',
     guestNoticeLink: 'Learn more',
@@ -448,9 +497,34 @@ export const DICTIONARY: Record<Locale, Dictionary> = {
     signupVerifyEmailTitle: 'Use your existing email',
     signupVerifyEmailSubtitle:
       'Verify your existing email address first to create your VZ Account and reserve your username.',
+    signupVerifyContactTitle: 'Verify your email or phone number',
+    signupVerifyContactSubtitle:
+      'Choose to verify with your existing email or phone number to create your VZ Account and reserve your username.',
+    verifyTabEmail: 'Email',
+    verifyTabPhone: 'Phone number',
     existingEmailLabel: 'Your existing email address',
     existingEmailHint: 'You need to confirm this email belongs to you',
+    existingPhoneLabel: 'Your active phone number',
+    existingPhoneHint: 'Indonesian format (08...) or international (+62...)',
+    phoneChannelSelectLabel: 'Send verification code via:',
+    phoneCategoryLabel: 'Choose phone verification method:',
+    phoneCatOtp: 'OTP Code',
+    phoneCatMissedCall: 'Missed Call',
+    phoneCatReverseOtp: 'Send Text',
+    phoneChannelVoiceCall: 'Voice Call',
+    sendMissedCallBtn: 'Place Missed Call',
+    missedCallSentBanner: (phone, digitsLength, maskedPrefix) =>
+      `We placed a missed call to ${phone} from ${maskedPrefix}. No need to answer — enter the last ${digitsLength} digits of the caller number.`,
+    missedCallDigitsLabel: (digitsLength) => `Enter last ${digitsLength} digits of caller`,
+    reverseOtpStartBtn: 'Generate verification code',
+    reverseOtpChannelLabel: 'Send verification text to us via:',
+    reverseOtpInstructions: (code, destination, channelLabel) =>
+      `Send a message containing ${code} to ${destination} on ${channelLabel} from your phone number, then tap check status below.`,
+    reverseOtpOpenAppBtn: (channelLabel) => `Open ${channelLabel} & Send Code`,
+    reverseOtpCheckStatusBtn: 'I sent the message — Verify',
     verifyEmailCodeSent: (email) => `A 6-digit verification code was sent to ${email}.`,
+    verifyPhoneCodeSent: (phone, channelLabel) =>
+      `A 6-digit verification code was sent to ${phone} via ${channelLabel}.`,
     signupUsernameTitle: 'Choose your username',
     signupUsernameSubtitle:
       'Your username reserves your matching @imy.li handle so nobody else can claim it.',

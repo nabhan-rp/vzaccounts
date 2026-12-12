@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Check,
   Copy,
@@ -13,6 +14,8 @@ import {
 import type { PhoneChannel } from '../lib/authCore';
 import { apiRequest, translateError, type PublicUser } from '../lib/apiClient';
 import { DICTIONARY, type Locale } from '../lib/i18n';
+import { createBrowserPasskey } from '../lib/webauthn';
+import { PhoneNumberInput } from './PhoneNumberInput';
 import {
   ErrorBanner,
   FloatingInput,
@@ -30,46 +33,49 @@ interface SecurityOptionsModalProps {
 }
 
 /**
- * Deterministic visual QR pattern for TOTP enrollment preview alongside the standard Base32 key.
+ * Real RFC-compliant scannable TOTP QR code rendered as a PNG data URL (no raw HTML injection).
  */
-function TotpQrPattern({ seed }: { seed: string }) {
-  const size = 21;
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const cells: Array<{ x: number; y: number }> = [];
-  const isFinder = (x: number, y: number) =>
-    (x < 7 && y < 7) || (x >= size - 7 && y < 7) || (x < 7 && y >= size - 7);
+function RealTotpQrCode({ otpauthUri }: { otpauthUri: string }) {
+  const [dataUrl, setDataUrl] = useState<string>('');
 
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
-      if (isFinder(x, y)) {
-        const lx = x >= size - 7 ? x - (size - 7) : x;
-        const ly = y >= size - 7 ? y - (size - 7) : y;
-        const border = lx === 0 || lx === 6 || ly === 0 || ly === 6;
-        const center = lx >= 2 && lx <= 4 && ly >= 2 && ly <= 4;
-        if (border || center) cells.push({ x, y });
-      } else {
-        const bit = ((hash ^ (x * 73856093) ^ (y * 19349663)) >>> 0) % 3 === 0;
-        if (bit) cells.push({ x, y });
-      }
-    }
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(otpauthUri, {
+      width: 144,
+      margin: 1,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#1F1F1F', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (active) setDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [otpauthUri]);
+
+  if (!dataUrl) {
+    return (
+      <div
+        aria-label="Memuat Kode QR Aplikasi Authenticator"
+        className="flex h-[136px] w-[136px] shrink-0 items-center justify-center rounded-lg border border-[#E0E2E0] bg-white text-xs text-[#444746]"
+      >
+        QR...
+      </div>
+    );
   }
 
   return (
-    <svg
-      width="120"
-      height="120"
-      viewBox={`0 0 ${size} ${size}`}
-      aria-label="Kode QR Aplikasi Authenticator"
-      className="rounded-lg border border-[#E0E2E0] bg-white p-2"
-    >
-      {cells.map((c) => (
-        <rect key={`${c.x}-${c.y}`} x={c.x} y={c.y} width="1" height="1" fill="#1F1F1F" />
-      ))}
-    </svg>
+    <img
+      src={dataUrl}
+      alt="Kode QR Aplikasi Authenticator"
+      width={136}
+      height={136}
+      className="h-[136px] w-[136px] shrink-0 rounded-lg border border-[#E0E2E0] bg-white p-1.5"
+    />
   );
 }
 
@@ -93,12 +99,19 @@ export function SecurityOptionsModal({
   } | null>(null);
   const [totpCode, setTotpCode] = useState('');
 
-  // Recovery email state
+  // Recovery email state (with OTP verification when changing to a new address)
   const [editingRecEmail, setEditingRecEmail] = useState(false);
   const [recEmailInput, setRecEmailInput] = useState(user.recoveryEmail || user.primaryEmail);
+  const [recEmailOtpSent, setRecEmailOtpSent] = useState(false);
+  const [recEmailCode, setRecEmailCode] = useState('');
+  const [recEmailPreviewCode, setRecEmailPreviewCode] = useState<string | null>(null);
 
-  // 12-word phrase newly generated preview
-  const [newPhraseWords, setNewPhraseWords] = useState<string[] | null>(null);
+  // 12-word phrase 2-step verified enrollment state
+  const [pendingPhrase, setPendingPhrase] = useState<{
+    words: string[];
+    challengeIndices: number[];
+  } | null>(null);
+  const [phraseAnswers, setPhraseAnswers] = useState<Record<number, string>>({});
   const [copiedPhrase, setCopiedPhrase] = useState(false);
 
   // Passkey state
@@ -202,12 +215,123 @@ export function SecurityOptionsModal({
   async function handleSaveRecoveryEmail(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setNotice('');
+    setLoading(true);
+    if (recEmailOtpSent) {
+      const res = await apiRequest<{ ok: boolean; user?: PublicUser }>(
+        '/api/account/security/recovery-email',
+        {
+          method: 'POST',
+          body: { action: 'confirm', code: recEmailCode.trim() },
+        }
+      );
+      setLoading(false);
+      if (!res.ok || !res.data.user) {
+        setError(translateError(res.data.error, locale));
+        return;
+      }
+      setEditingRecEmail(false);
+      setRecEmailOtpSent(false);
+      setRecEmailCode('');
+      setRecEmailPreviewCode(null);
+      onUserUpdated(res.data.user);
+      setNotice(
+        locale === 'id' ? 'Email pemulihan berhasil diverifikasi.' : 'Recovery email verified.'
+      );
+      return;
+    }
+
+    const res = await apiRequest<{
+      ok: boolean;
+      user?: PublicUser;
+      requiresVerification?: boolean;
+      previewCode?: string;
+    }>('/api/account/security/recovery-email', {
+      method: 'POST',
+      body: { email: recEmailInput.trim(), enabled: true },
+    });
+    setLoading(false);
+    if (!res.ok) {
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+    if (res.data.requiresVerification) {
+      setRecEmailOtpSent(true);
+      setRecEmailCode('');
+      setRecEmailPreviewCode(res.data.previewCode ?? null);
+      return;
+    }
+    if (res.data.user) {
+      setEditingRecEmail(false);
+      onUserUpdated(res.data.user);
+      setNotice(
+        locale === 'id' ? 'Email pemulihan berhasil diaktifkan.' : 'Recovery email enabled.'
+      );
+    }
+  }
+
+  async function handleDisableRecoveryEmail() {
+    setError('');
+    setNotice('');
     setLoading(true);
     const res = await apiRequest<{ ok: boolean; user?: PublicUser }>(
       '/api/account/security/recovery-email',
+      { method: 'POST', body: { enabled: false } }
+    );
+    setLoading(false);
+    if (res.ok && res.data.user) {
+      setRecEmailOtpSent(false);
+      onUserUpdated(res.data.user);
+    }
+  }
+
+  async function handleBeginPhrase() {
+    setError('');
+    setNotice('');
+    setLoading(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      words?: string[];
+      challengeIndices?: number[];
+    }>('/api/account/security/recovery-phrase', {
+      method: 'POST',
+      body: { action: 'begin' },
+    });
+    setLoading(false);
+    if (!res.ok || !res.data.words || !res.data.challengeIndices) {
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+    setPendingPhrase({
+      words: res.data.words,
+      challengeIndices: res.data.challengeIndices,
+    });
+    setPhraseAnswers({});
+  }
+
+  async function handleConfirmPhrase(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pendingPhrase) return;
+    setError('');
+    setNotice('');
+    const answers = pendingPhrase.challengeIndices.map((idx) => ({
+      index: idx,
+      word: (phraseAnswers[idx] || '').trim().toLowerCase(),
+    }));
+    if (answers.some((a) => !a.word)) {
+      setError(
+        locale === 'id'
+          ? 'Isi ketiga kata verifikasi terlebih dahulu.'
+          : 'Please enter all three verification words.'
+      );
+      return;
+    }
+    setLoading(true);
+    const res = await apiRequest<{ ok: boolean; user?: PublicUser }>(
+      '/api/account/security/recovery-phrase',
       {
         method: 'POST',
-        body: { email: recEmailInput.trim(), enabled: true },
+        body: { action: 'confirm', answers },
       }
     );
     setLoading(false);
@@ -215,30 +339,27 @@ export function SecurityOptionsModal({
       setError(translateError(res.data.error, locale));
       return;
     }
-    setEditingRecEmail(false);
+    setPendingPhrase(null);
+    setPhraseAnswers({});
     onUserUpdated(res.data.user);
+    setNotice(
+      locale === 'id'
+        ? 'Frasa 12 kata pemulihan berhasil diverifikasi dan diaktifkan.'
+        : '12-word recovery phrase verified and enabled.'
+    );
   }
 
-  async function handleDisableRecoveryEmail() {
+  async function handleDisablePhrase() {
+    setError('');
+    setNotice('');
     setLoading(true);
     const res = await apiRequest<{ ok: boolean; user?: PublicUser }>(
-      '/api/account/security/recovery-email',
-      { method: 'POST', body: { enabled: false } }
-    );
-    setLoading(false);
-    if (res.ok && res.data.user) onUserUpdated(res.data.user);
-  }
-
-  async function handleGeneratePhrase() {
-    setError('');
-    setLoading(true);
-    const res = await apiRequest<{ ok: boolean; words?: string[]; user?: PublicUser }>(
       '/api/account/security/recovery-phrase',
-      { method: 'POST', body: { action: 'generate' } }
+      { method: 'POST', body: { action: 'disable' } }
     );
     setLoading(false);
-    if (res.ok && res.data.user && res.data.words) {
-      setNewPhraseWords(res.data.words);
+    if (res.ok && res.data.user) {
+      setPendingPhrase(null);
       onUserUpdated(res.data.user);
     }
   }
@@ -246,22 +367,65 @@ export function SecurityOptionsModal({
   async function handleAddPasskey(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
-    const res = await apiRequest<{ ok: boolean; user?: PublicUser }>(
-      '/api/account/security/passkey',
+
+    const optRes = await apiRequest<{
+      ok: boolean;
+      challengeId?: string;
+      challenge?: string;
+      rp?: { id: string; name: string };
+      user?: { id: string; name: string; displayName: string };
+      excludeCredentialIds?: string[];
+    }>('/api/account/security/passkey/options', {
+      method: 'POST',
+    });
+    if (
+      !optRes.ok ||
+      !optRes.data.challengeId ||
+      !optRes.data.challenge ||
+      !optRes.data.rp ||
+      !optRes.data.user
+    ) {
+      setLoading(false);
+      setError(translateError(optRes.data.error, locale));
+      return;
+    }
+
+    const credRes = await createBrowserPasskey({
+      challenge: optRes.data.challenge,
+      rp: optRes.data.rp,
+      user: optRes.data.user,
+      excludeCredentialIds: optRes.data.excludeCredentialIds,
+    });
+    if (!credRes.ok) {
+      setLoading(false);
+      setError(translateError(credRes.error, locale));
+      return;
+    }
+
+    const verifyRes = await apiRequest<{ ok: boolean; user?: PublicUser }>(
+      '/api/account/security/passkey/verify',
       {
         method: 'POST',
-        body: { label: passkeyLabel.trim() || 'Perangkat Ini' },
+        body: {
+          challengeId: optRes.data.challengeId,
+          label: passkeyLabel.trim() || 'Perangkat Ini',
+          credential: credRes.credential,
+        },
       }
     );
     setLoading(false);
-    if (!res.ok || !res.data.user) {
-      setError(translateError(res.data.error, locale));
+    if (!verifyRes.ok || !verifyRes.data.user) {
+      setError(translateError(verifyRes.data.error, locale));
       return;
     }
     setPasskeyLabel('');
     setAddingPasskey(false);
-    onUserUpdated(res.data.user);
+    onUserUpdated(verifyRes.data.user);
+    setNotice(
+      locale === 'id' ? 'Kunci Sandi berhasil didaftarkan pada perangkat ini.' : 'Passkey registered.'
+    );
   }
 
   async function handleDeletePasskey(id: string) {
@@ -393,7 +557,7 @@ export function SecurityOptionsModal({
               className="space-y-3 rounded-2xl border border-[#E0E2E0] bg-[#F8FAFD] p-4"
             >
               <div className="flex flex-col items-start gap-4 sm:flex-row">
-                <TotpQrPattern seed={totpSetup.otpauthUri} />
+                <RealTotpQrCode otpauthUri={totpSetup.otpauthUri} />
                 <div className="space-y-2 text-xs text-[#444746]">
                   <p className="font-medium text-[#1F1F1F]">
                     {locale === 'id'
@@ -458,22 +622,60 @@ export function SecurityOptionsModal({
           </div>
 
           {editingRecEmail && (
-            <form onSubmit={handleSaveRecoveryEmail} className="flex flex-col gap-2 sm:flex-row">
+            <form
+              onSubmit={handleSaveRecoveryEmail}
+              className="space-y-3 rounded-2xl border border-[#E0E2E0] bg-[#F8FAFD] p-4"
+            >
               <FloatingInput
                 label={t.methodRecoveryEmail}
                 type="email"
                 value={recEmailInput}
-                onChange={(e) => setRecEmailInput(e.target.value)}
+                onChange={(e) => {
+                  setRecEmailInput(e.target.value);
+                  if (recEmailOtpSent) {
+                    setRecEmailOtpSent(false);
+                    setRecEmailCode('');
+                    setRecEmailPreviewCode(null);
+                  }
+                }}
                 required
               />
-              <PrimaryButton type="submit" loading={loading}>
-                {t.saveChanges}
-              </PrimaryButton>
+              {recEmailOtpSent && (
+                <div className="space-y-2">
+                  <p className="text-xs text-[#444746]">
+                    {locale === 'id'
+                      ? `Masukkan kode 6 digit yang dikirim ke ${recEmailInput.trim()}.`
+                      : `Enter the 6-digit verification code sent to ${recEmailInput.trim()}.`}
+                  </p>
+                  {recEmailPreviewCode && (
+                    <p className="text-xs text-[#444746]">
+                      {locale === 'id' ? 'Kode verifikasi Anda: ' : 'Your verification code: '}
+                      <strong className="font-mono font-semibold text-[#0B57D0] tabular-nums">
+                        {recEmailPreviewCode}
+                      </strong>
+                    </p>
+                  )}
+                  <FloatingInput
+                    label={t.enterCodeLabel}
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={recEmailCode}
+                    onChange={(e) => setRecEmailCode(e.target.value.replace(/[^0-9]/g, ''))}
+                    className="font-mono tracking-[0.2em] tabular-nums"
+                    required
+                  />
+                </div>
+              )}
+              <div className="flex justify-end">
+                <PrimaryButton type="submit" loading={loading}>
+                  {recEmailOtpSent ? t.saveChanges : t.next}
+                </PrimaryButton>
+              </div>
             </form>
           )}
         </div>
 
-        {/* 3. 12-Word Recovery Phrase */}
+        {/* 3. 12-Word Recovery Phrase (Strict 2-step verified enrollment) */}
         <div className="space-y-3 border-b border-[#E0E2E0] pb-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -485,19 +687,33 @@ export function SecurityOptionsModal({
                 </p>
               </div>
             </div>
-            <TextButton onClick={handleGeneratePhrase}>
-              {user.recoveryPhraseEnabled
-                ? locale === 'id'
-                  ? 'Buat Ulang'
-                  : 'Regenerate'
-                : t.setup}
-            </TextButton>
+            <div className="flex items-center gap-1">
+              {user.recoveryPhraseEnabled && (
+                <TextButton
+                  onClick={handleDisablePhrase}
+                  disabled={loading}
+                  className="text-[#B3261E] hover:bg-[#FCEEEE]"
+                >
+                  {t.remove}
+                </TextButton>
+              )}
+              <TextButton onClick={handleBeginPhrase} disabled={loading}>
+                {user.recoveryPhraseEnabled
+                  ? locale === 'id'
+                    ? 'Buat Ulang'
+                    : 'Regenerate'
+                  : t.setup}
+              </TextButton>
+            </div>
           </div>
 
-          {newPhraseWords && (
-            <div className="space-y-2.5 rounded-2xl border border-[#E0E2E0] bg-[#F8FAFD] p-4">
+          {pendingPhrase && (
+            <form
+              onSubmit={handleConfirmPhrase}
+              className="space-y-3.5 rounded-2xl border border-[#E0E2E0] bg-[#F8FAFD] p-4"
+            >
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                {newPhraseWords.map((w, i) => (
+                {pendingPhrase.words.map((w, i) => (
                   <div key={`${i}-${w}`} className="rounded bg-white px-2.5 py-1.5 text-xs">
                     <span className="mr-1.5 text-[#444746] tabular-nums">{i + 1}.</span>
                     <span className="font-mono font-medium text-[#1F1F1F]">{w}</span>
@@ -508,7 +724,7 @@ export function SecurityOptionsModal({
                 type="button"
                 onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(newPhraseWords.join(' '));
+                    await navigator.clipboard.writeText(pendingPhrase.words.join(' '));
                   } catch {
                     // ignore
                   }
@@ -520,7 +736,48 @@ export function SecurityOptionsModal({
                 <Copy className="h-3.5 w-3.5" />
                 <span>{copiedPhrase ? t.copiedWords : t.copyWords}</span>
               </button>
-            </div>
+
+              <div className="space-y-2 border-t border-[#E0E2E0] pt-3">
+                <p className="text-xs font-medium text-[#1F1F1F]">
+                  {locale === 'id'
+                    ? 'Verifikasi 3 kata berikut sebelum menyimpan frasa pemulihan Anda:'
+                    : 'Verify these 3 words before saving your recovery phrase:'}
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {pendingPhrase.challengeIndices.map((wordIdx) => (
+                    <FloatingInput
+                      key={wordIdx}
+                      label={locale === 'id' ? `Kata #${wordIdx + 1}` : `Word #${wordIdx + 1}`}
+                      value={phraseAnswers[wordIdx] || ''}
+                      onChange={(e) =>
+                        setPhraseAnswers((prev) => ({
+                          ...prev,
+                          [wordIdx]: e.target.value.toLowerCase().replace(/\s+/g, ''),
+                        }))
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="font-mono"
+                      required
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2">
+                <TextButton
+                  onClick={() => {
+                    setPendingPhrase(null);
+                    setPhraseAnswers({});
+                  }}
+                >
+                  {t.cancel}
+                </TextButton>
+                <PrimaryButton type="submit" loading={loading}>
+                  {t.saveChanges}
+                </PrimaryButton>
+              </div>
+            </form>
           )}
         </div>
 
@@ -624,10 +881,12 @@ export function SecurityOptionsModal({
                   </button>
                 ))}
               </div>
-              <FloatingInput
-                label={locale === 'id' ? 'Nomor telepon (08... / +62...)' : 'Phone number'}
+              <PhoneNumberInput
+                label={locale === 'id' ? 'Nomor telepon aktif' : 'Phone number'}
+                locale={locale}
                 value={phoneInput}
-                onChange={(e) => setPhoneInput(e.target.value)}
+                onChange={(nextPhone) => setPhoneInput(nextPhone)}
+                disabled={loading}
                 required
               />
               {phoneOtpSent && (

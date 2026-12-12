@@ -81,8 +81,10 @@ export function AccountHub({
             </p>
             <p className="truncate text-sm text-[#444746]">@{user.username}</p>
             <p className="truncate text-xs text-[#444746]">
-              {user.vzMailActivated ? `${user.vzMail} · ` : ''}
-              {user.primaryEmail}
+              {user.vzMailActivated && user.primaryEmail !== user.vzMail ? `${user.vzMail} · ` : ''}
+              {!user.primaryEmailVerified && user.phoneVerified && user.phoneNumber
+                ? user.phoneNumber
+                : user.primaryEmail}
             </p>
           </div>
         </div>

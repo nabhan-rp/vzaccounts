@@ -13,10 +13,35 @@ import { base64UrlEncode, type PhoneChannel } from './authCore';
 
 export const PHONE_CHANNELS: readonly PhoneChannel[] = ['whatsapp', 'telegram', 'sms'] as const;
 
+export type PhoneVerificationCategory = 'otp' | 'missed_call' | 'reverse_otp';
+export type PhoneOtpDeliveryChannel = PhoneChannel | 'voice_call';
+export type ReverseOtpChannel = PhoneChannel;
+
 export interface PhoneChannelsConfig {
   whatsapp: boolean;
   telegram: boolean;
   sms: boolean;
+  anyEnabled: boolean;
+  simulationMode: boolean;
+}
+
+export interface PhoneVerificationMethodsConfig {
+  otp: {
+    whatsapp: boolean;
+    telegram: boolean;
+    sms: boolean;
+    voiceCall: boolean;
+    anyEnabled: boolean;
+  };
+  missedCall: {
+    enabled: boolean;
+  };
+  reverseOtp: {
+    whatsapp: boolean;
+    telegram: boolean;
+    sms: boolean;
+    anyEnabled: boolean;
+  };
   anyEnabled: boolean;
   simulationMode: boolean;
 }
@@ -113,10 +138,21 @@ export interface SocialEnvSource {
   AUTH0_CLIENT_ID?: string;
   VITE_AUTH0_CLIENT_ID?: string;
   TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_BOT_USERNAME?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
   WHATSAPP_CLOUD_TOKEN?: string;
   WHATSAPP_PHONE_NUMBER_ID?: string;
+  WHATSAPP_REVERSE_NUMBER?: string;
+  WHATSAPP_APP_SECRET?: string;
+  WHATSAPP_WEBHOOK_VERIFY_TOKEN?: string;
   SMS_GATEWAY_URL?: string;
   SMS_GATEWAY_API_KEY?: string;
+  SMS_REVERSE_NUMBER?: string;
+  VOICE_OTP_GATEWAY_URL?: string;
+  VOICE_OTP_API_KEY?: string;
+  MISSED_CALL_GATEWAY_URL?: string;
+  MISSED_CALL_API_KEY?: string;
+  REVERSE_OTP_WEBHOOK_SECRET?: string;
 }
 
 export function getPhoneChannelsConfig(
@@ -151,6 +187,159 @@ export function getPhoneChannelsConfig(
 
 export function getActivePhoneChannels(config: PhoneChannelsConfig): PhoneChannel[] {
   return PHONE_CHANNELS.filter((channel) => Boolean(config[channel]));
+}
+
+export function getPhoneVerificationMethodsConfig(
+  env: SocialEnvSource,
+  options?: { allowLocalSimulation?: boolean }
+): PhoneVerificationMethodsConfig {
+  const otpWhatsapp = Boolean(
+    env.WHATSAPP_CLOUD_TOKEN?.trim() && env.WHATSAPP_PHONE_NUMBER_ID?.trim()
+  );
+  const otpTelegram = Boolean(env.TELEGRAM_BOT_TOKEN?.trim());
+  const otpSms = Boolean(env.SMS_GATEWAY_URL?.trim() && env.SMS_GATEWAY_API_KEY?.trim());
+  const otpVoiceCall = Boolean(
+    env.VOICE_OTP_GATEWAY_URL?.trim() && env.VOICE_OTP_API_KEY?.trim()
+  );
+  const otpAny = otpWhatsapp || otpTelegram || otpSms || otpVoiceCall;
+
+  const missedCallEnabled = Boolean(
+    env.MISSED_CALL_GATEWAY_URL?.trim() && env.MISSED_CALL_API_KEY?.trim()
+  );
+
+  const reverseWhatsapp = Boolean(
+    env.WHATSAPP_REVERSE_NUMBER?.trim() &&
+      (env.WHATSAPP_APP_SECRET?.trim() || env.REVERSE_OTP_WEBHOOK_SECRET?.trim())
+  );
+  const reverseTelegram = Boolean(
+    env.TELEGRAM_BOT_TOKEN?.trim() &&
+      env.TELEGRAM_BOT_USERNAME?.trim() &&
+      env.TELEGRAM_WEBHOOK_SECRET?.trim()
+  );
+  const reverseSms = Boolean(
+    env.SMS_REVERSE_NUMBER?.trim() && env.REVERSE_OTP_WEBHOOK_SECRET?.trim()
+  );
+  const reverseAny = reverseWhatsapp || reverseTelegram || reverseSms;
+
+  const hasReal = otpAny || missedCallEnabled || reverseAny;
+
+  if (!hasReal && options?.allowLocalSimulation) {
+    return {
+      otp: {
+        whatsapp: true,
+        telegram: true,
+        sms: true,
+        voiceCall: true,
+        anyEnabled: true,
+      },
+      missedCall: {
+        enabled: true,
+      },
+      reverseOtp: {
+        whatsapp: true,
+        telegram: true,
+        sms: true,
+        anyEnabled: true,
+      },
+      anyEnabled: true,
+      simulationMode: true,
+    };
+  }
+
+  return {
+    otp: {
+      whatsapp: otpWhatsapp,
+      telegram: otpTelegram,
+      sms: otpSms,
+      voiceCall: otpVoiceCall,
+      anyEnabled: otpAny,
+    },
+    missedCall: {
+      enabled: missedCallEnabled,
+    },
+    reverseOtp: {
+      whatsapp: reverseWhatsapp,
+      telegram: reverseTelegram,
+      sms: reverseSms,
+      anyEnabled: reverseAny,
+    },
+    anyEnabled: hasReal,
+    simulationMode: false,
+  };
+}
+
+export function getActivePhoneVerificationCategories(
+  config: PhoneVerificationMethodsConfig | undefined
+): PhoneVerificationCategory[] {
+  if (!config || !config.anyEnabled) return [];
+  const categories: PhoneVerificationCategory[] = [];
+  if (config.otp.anyEnabled) categories.push('otp');
+  if (config.missedCall.enabled) categories.push('missed_call');
+  if (config.reverseOtp.anyEnabled) categories.push('reverse_otp');
+  return categories;
+}
+
+export function getActiveOtpDeliveryChannels(
+  config: PhoneVerificationMethodsConfig | undefined
+): PhoneOtpDeliveryChannel[] {
+  if (!config) return [];
+  const list: PhoneOtpDeliveryChannel[] = [];
+  if (config.otp.whatsapp) list.push('whatsapp');
+  if (config.otp.telegram) list.push('telegram');
+  if (config.otp.sms) list.push('sms');
+  if (config.otp.voiceCall) list.push('voice_call');
+  return list;
+}
+
+export function getActiveReverseOtpChannels(
+  config: PhoneVerificationMethodsConfig | undefined
+): ReverseOtpChannel[] {
+  if (!config) return [];
+  const list: ReverseOtpChannel[] = [];
+  if (config.reverseOtp.whatsapp) list.push('whatsapp');
+  if (config.reverseOtp.telegram) list.push('telegram');
+  if (config.reverseOtp.sms) list.push('sms');
+  return list;
+}
+
+export function extractReverseOtpCode(rawText: string | null | undefined): string | null {
+  if (!rawText) return null;
+  const match = rawText.toUpperCase().match(/\bVZ-?(\d{6})\b/);
+  if (!match) return null;
+  return `VZ-${match[1]}`;
+}
+
+export function buildReverseOtpDeepLink(
+  channel: ReverseOtpChannel,
+  destination: string,
+  code: string
+): string {
+  const cleanCode = code.trim().toUpperCase();
+  if (channel === 'whatsapp') {
+    const digits = destination.replace(/[^0-9]/g, '');
+    return `https://wa.me/${digits}?text=${encodeURIComponent(cleanCode)}`;
+  }
+  if (channel === 'telegram') {
+    const bot = destination.trim().replace(/^@+/, '');
+    return `https://t.me/${encodeURIComponent(bot)}?start=${encodeURIComponent(cleanCode)}`;
+  }
+  const smsNumber = destination.replace(/[^0-9+]/g, '');
+  return `sms:${smsNumber}?body=${encodeURIComponent(cleanCode)}`;
+}
+
+export async function computeHmacSha256Hex(secret: string, rawBody: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(rawBody));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export function resolvePreferredPhoneChannel(

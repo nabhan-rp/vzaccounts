@@ -8,8 +8,11 @@
    - Utama: **Google**, **Apple**, **Microsoft**, **Facebook** *(termasuk auto-fill tanggal lahir `user_birthday`, gender `user_gender`, & kota asal `user_hometown`)*
    - Tambahan (Plug & Play): **X / Twitter**, **GitHub**, **TikTok**, **Amazon**, **Yahoo**, **LinkedIn**, **LINE**, **VK / VKontakte**, **Yandex**
    - Akun VZ Lama — **Auth0 React SPA SDK** (`legacy.accounts.vz.gay`)
-   - **Kanal OTP Telepon 2FA Gratis** (**Telegram BotFather**, **Meta WhatsApp Cloud API**, & **SMS Gateway**) — lihat [Bagian 17 di `./oauth-setup.md`](./oauth-setup.md#17-panduan-setup-kanal-otp-telepon-2fa-gratis--free-tier)
    - Ringkasan `wrangler secret put` & Cloudflare Email Sending (`security@noreply.vz.gay`)
+2. **[Panduan Setup & Referensi API Verifikasi Nomor Telepon (`./phone-verification-api.md`)](./phone-verification-api.md)**
+   - 3 Kategori utama (*secret-gated*): **Kode OTP** (WhatsApp, Telegram, SMS, Telepon Suara), **Missed Call / Flash Call** (Citcall / Sinch), dan **Kirim Teks / Reverse OTP** (gratis via Telegram Bot & WhatsApp Cloud API, plus SMS masuk)
+   - Normalisasi & validasi regex nomor telepon internasional (lokal `08...`, tanda kurung US `+1 (415)...`, trunk `(0)` UK/EU, dll.)
+   - Kontrak lengkap REST API pendaftaran, pemulihan akun, 2FA keamanan, webhook masuk, dan perintah `wrangler secret put`
 
 ## Ringkasan Deploy Cloudflare Workers
 

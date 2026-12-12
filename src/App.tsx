@@ -52,11 +52,16 @@ function AppContent() {
     const lang = new URLSearchParams(window.location.search).get('hl');
     return lang === 'en' ? 'en' : 'id';
   });
-  const [view, setView] = useState<AppView>(() =>
-    window.location.pathname.includes('signup') || window.location.pathname.includes('register')
+  const [view, setView] = useState<AppView>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const hint = (params.get('screen_hint') || params.get('mode') || '').toLowerCase();
+    return window.location.pathname.includes('signup') ||
+      window.location.pathname.includes('register') ||
+      hint === 'signup' ||
+      hint === 'register'
       ? 'register'
-      : 'login'
-  );
+      : 'login';
+  });
   const [accountType, setAccountType] = useState<AccountType>('personal');
   const [user, setUser] = useState<PublicUser | null>(null);
   const [bootLoading, setBootLoading] = useState(true);

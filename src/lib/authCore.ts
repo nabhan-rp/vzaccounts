@@ -1,4 +1,5 @@
 import { checkReservedUsername } from './reservedUsernames';
+import { DEFAULT_PHONE_COUNTRY_ISO2, parsePhoneNumber } from './phoneCountries';
 
 export const VZ_MAIL_DOMAIN = 'imy.li';
 
@@ -981,17 +982,27 @@ export function validateOAuthRedirect(
   return { valid: true, client };
 }
 
-export function validatePhoneNumber(raw: string): { valid: boolean; normalized: string } {
-  const cleaned = raw.trim().replace(/[\s()-]/g, '');
-  if (!/^\+?[0-9]{9,15}$/.test(cleaned)) {
-    return { valid: false, normalized: '' };
+export function validatePhoneNumber(
+  raw: string,
+  defaultCountryIso2: string = DEFAULT_PHONE_COUNTRY_ISO2
+): { valid: boolean; normalized: string } {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return { valid: false, normalized: '' };
+
+  const primary = parsePhoneNumber(trimmed, defaultCountryIso2);
+  if (primary.valid && primary.e164) {
+    return { valid: true, normalized: primary.e164 };
   }
-  const normalized = cleaned.startsWith('0')
-    ? `+62${cleaned.slice(1)}`
-    : cleaned.startsWith('+')
-      ? cleaned
-      : `+${cleaned}`;
-  return { valid: true, normalized };
+
+  // Fallback for webhook payloads that omit leading '+' (e.g. WhatsApp Cloud API `14155552671` or `447911123456`)
+  if (!trimmed.startsWith('+') && !trimmed.startsWith('0') && !trimmed.startsWith('(')) {
+    const asIntl = parsePhoneNumber(`+${trimmed}`, defaultCountryIso2);
+    if (asIntl.valid && asIntl.e164) {
+      return { valid: true, normalized: asIntl.e164 };
+    }
+  }
+
+  return { valid: false, normalized: '' };
 }
 
 export interface OneTimeUsernameClaimInput {

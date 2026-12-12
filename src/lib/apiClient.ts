@@ -5,14 +5,34 @@ import type {
   TwoFactorMethodType,
 } from './authCore';
 import type { Locale } from './i18n';
-import type { OAuthSocialProvider, PhoneChannelsConfig, SocialProvider } from './socialOAuth';
+import type {
+  OAuthSocialProvider,
+  PhoneChannelsConfig,
+  PhoneOtpDeliveryChannel,
+  PhoneVerificationCategory,
+  PhoneVerificationMethodsConfig,
+  ReverseOtpChannel,
+  SocialProvider,
+} from './socialOAuth';
 
-export type { OAuthSocialProvider, PhoneChannelsConfig, SocialProvider };
+export type {
+  OAuthSocialProvider,
+  PhoneChannelsConfig,
+  PhoneOtpDeliveryChannel,
+  PhoneVerificationCategory,
+  PhoneVerificationMethodsConfig,
+  ReverseOtpChannel,
+  SocialProvider,
+};
 
 export type SocialConfigResponse = Record<OAuthSocialProvider, boolean> & {
   legacyAuthUrl: string;
   legacyOAuthReady: boolean;
   phoneChannels: PhoneChannelsConfig;
+  phoneVerification?: PhoneVerificationMethodsConfig;
+  isLocalDev?: boolean;
+  turnstileSiteKey?: string;
+  turnstileRequired?: boolean;
 };
 
 export interface PublicUser {
@@ -148,9 +168,15 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     PASSKEY_NOT_FOUND: 'Belum ada kunci sandi yang terdaftar untuk akun ini.',
     PHRASE_NOT_FOUND: 'Frasa 12 kata pemulihan tidak cocok dengan akun mana pun.',
     INVALID_PHONE: 'Masukkan nomor telepon yang valid (contoh: 08123456789).',
+    PHONE_ALREADY_REGISTERED: 'Nomor telepon ini sudah terdaftar pada Akun VZ lain.',
     PHONE_NOT_FOUND: 'Nomor telepon ini belum terdaftar atau belum terverifikasi pada Akun VZ mana pun.',
+    CONTACT_NOT_VERIFIED: 'Verifikasi alamat email atau nomor telepon Anda terlebih dahulu.',
+    CONTACT_VERIFICATION_EXPIRED: 'Sesi verifikasi berakhir. Silakan verifikasi ulang email atau nomor telepon Anda.',
     CHANNEL_NOT_CONFIGURED: 'Kanal verifikasi ini belum diaktifkan. Pilih kanal aktif lain yang tersedia.',
     PHONE_DELIVERY_FAILED: 'Kode verifikasi belum dapat dikirim melalui kanal ini. Coba kanal lain atau ulangi sebentar lagi.',
+    MISSED_CALL_FAILED: 'Panggilan missed call belum dapat dilakukan saat ini. Coba metode verifikasi lain atau ulangi sebentar lagi.',
+    REVERSE_OTP_EXPIRED: 'Sesi verifikasi kirim teks telah kedaluwarsa. Buat kode baru untuk mencoba lagi.',
+    REVERSE_OTP_PENDING: 'Kami belum menerima pesan kode dari nomor Anda. Pastikan Anda mengirim dari nomor yang sama lalu coba cek lagi.',
     RESET_TOKEN_EXPIRED: 'Sesi penggantian kata sandi telah berakhir. Silakan verifikasi ulang kode OTP Anda.',
     NEED_ALTERNATIVE_SIGNIN: 'Pastikan email terverifikasi atau kunci sandi aktif sebelum menonaktifkan sandi.',
     SETUP_EXPIRED: 'Sesi pengaturan kedaluwarsa. Silakan ulangi proses pengaturan.',
@@ -159,6 +185,21 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     SOCIAL_LOGIN_FAILED: 'Gagal menyelesaikan proses masuk dengan akun pihak ketiga. Silakan coba lagi.',
     SOCIAL_EMAIL_UNVERIFIED: 'Pastikan alamat email pada akun pihak ketiga Anda sudah terverifikasi.',
     PROVIDER_NOT_CONFIGURED: 'Metode masuk ini belum tersedia sementara waktu. Gunakan metode masuk lain.',
+    BOT_CHECK_FAILED: 'Verifikasi keamanan anti-bot gagal atau kedaluwarsa. Selesaikan verifikasi Turnstile lalu coba lagi.',
+    TURNSTILE_REQUIRED: 'Selesaikan verifikasi keamanan Cloudflare Turnstile terlebih dahulu.',
+    PHRASE_VERIFICATION_FAILED: 'Kata verifikasi yang Anda masukkan tidak cocok dengan 12 kata pemulihan Anda. Periksa kembali ejaan dan urutan katanya.',
+    WEBAUTHN_NOT_SUPPORTED: 'Peramban atau perangkat Anda belum mendukung Kunci Sandi (WebAuthn).',
+    WEBAUTHN_CANCELLED: 'Verifikasi Kunci Sandi dibatalkan atau waktu habis.',
+    WEBAUTHN_FAILED: 'Gagal memproses Kunci Sandi pada perangkat ini. Pastikan kunci layar/biometrik perangkat aktif.',
+    INVALID_WEBAUTHN_PAYLOAD: 'Data Kunci Sandi tidak valid. Silakan ulangi proses verifikasi.',
+    WEBAUTHN_CHALLENGE_MISMATCH: 'Tantangan Kunci Sandi tidak cocok atau sudah kedaluwarsa. Coba lagi.',
+    WEBAUTHN_ORIGIN_MISMATCH: 'Domain Kunci Sandi tidak sesuai dengan halaman ini.',
+    WEBAUTHN_RP_MISMATCH: 'Identitas domain Kunci Sandi tidak cocok.',
+    WEBAUTHN_USER_PRESENCE_REQUIRED: 'Konfirmasi kehadiran pengguna (sidik jari/PIN/kunci layar) diperlukan.',
+    WEBAUTHN_UNSUPPORTED_ALGORITHM: 'Algoritma Kunci Sandi perangkat ini belum didukung.',
+    WEBAUTHN_SIGNATURE_INVALID: 'Tanda tangan Kunci Sandi tidak valid. Coba lagi.',
+    WEBAUTHN_REPLAY_DETECTED: 'Kunci Sandi ditolak karena terdeteksi duplikasi perangkat keras.',
+    PASSKEY_ALREADY_REGISTERED: 'Kunci Sandi ini sudah terdaftar sebelumnya.',
     DEFAULT: 'Terjadi kendala saat memproses permintaan Anda. Silakan coba lagi.',
   },
   en: {
@@ -199,9 +240,15 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     PASSKEY_NOT_FOUND: 'No passkey is registered for this account yet.',
     PHRASE_NOT_FOUND: 'That 12-word recovery phrase did not match any account.',
     INVALID_PHONE: 'Enter a valid phone number (e.g. +628123456789).',
+    PHONE_ALREADY_REGISTERED: 'This phone number is already linked to another VZ Account.',
     PHONE_NOT_FOUND: 'This phone number is not linked or verified on any VZ Account.',
+    CONTACT_NOT_VERIFIED: 'Please verify your email address or phone number first.',
+    CONTACT_VERIFICATION_EXPIRED: 'Verification session expired. Please verify your email or phone number again.',
     CHANNEL_NOT_CONFIGURED: 'This verification channel is not currently active. Please choose another available channel.',
     PHONE_DELIVERY_FAILED: 'Unable to send the verification code on this channel right now. Try another channel or retry shortly.',
+    MISSED_CALL_FAILED: 'Unable to place the missed call right now. Try another verification method or retry shortly.',
+    REVERSE_OTP_EXPIRED: 'Your reverse-text verification session has expired. Generate a new code to try again.',
+    REVERSE_OTP_PENDING: 'We have not received your verification message yet. Make sure you send it from the same phone number and check again.',
     RESET_TOKEN_EXPIRED: 'Your password reset session has expired. Please verify a new OTP code.',
     NEED_ALTERNATIVE_SIGNIN: 'Keep a verified email or passkey active before disabling password sign-in.',
     SETUP_EXPIRED: 'Setup session expired. Please start again.',
@@ -210,6 +257,21 @@ const ERROR_MESSAGES: Record<Locale, Record<string, string>> = {
     SOCIAL_LOGIN_FAILED: 'Could not complete third-party sign-in. Please try again.',
     SOCIAL_EMAIL_UNVERIFIED: 'Please make sure the email address on your connected account is verified.',
     PROVIDER_NOT_CONFIGURED: 'This sign-in option is temporarily unavailable. Please choose another method.',
+    BOT_CHECK_FAILED: 'Anti-bot security check failed or expired. Complete the Turnstile challenge and try again.',
+    TURNSTILE_REQUIRED: 'Please complete the Cloudflare Turnstile security check first.',
+    PHRASE_VERIFICATION_FAILED: 'The words you entered do not match your 12-word recovery phrase. Check spelling and positions.',
+    WEBAUTHN_NOT_SUPPORTED: 'Your browser or device does not support Passkeys (WebAuthn).',
+    WEBAUTHN_CANCELLED: 'Passkey verification was cancelled or timed out.',
+    WEBAUTHN_FAILED: 'Could not complete Passkey operation on this device. Ensure device unlock/biometrics is enabled.',
+    INVALID_WEBAUTHN_PAYLOAD: 'Invalid Passkey payload. Please try again.',
+    WEBAUTHN_CHALLENGE_MISMATCH: 'Passkey challenge mismatch or expired. Please try again.',
+    WEBAUTHN_ORIGIN_MISMATCH: 'Passkey origin mismatch.',
+    WEBAUTHN_RP_MISMATCH: 'Passkey domain mismatch.',
+    WEBAUTHN_USER_PRESENCE_REQUIRED: 'User presence confirmation (biometrics/PIN/screen lock) is required.',
+    WEBAUTHN_UNSUPPORTED_ALGORITHM: 'This authenticator algorithm is not supported.',
+    WEBAUTHN_SIGNATURE_INVALID: 'Passkey signature verification failed. Please try again.',
+    WEBAUTHN_REPLAY_DETECTED: 'Passkey rejected due to a detected cloned authenticator.',
+    PASSKEY_ALREADY_REGISTERED: 'This Passkey is already registered.',
     DEFAULT: 'Something went wrong while processing your request. Please try again.',
   },
 };

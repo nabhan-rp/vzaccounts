@@ -1,17 +1,48 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, MailCheck, RefreshCw } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Mail,
+  MailCheck,
+  MessageCircle,
+  MessageSquare,
+  Phone,
+  PhoneCall,
+  PhoneIncoming,
+  RefreshCw,
+  Send,
+} from 'lucide-react';
 import {
   VZ_MAIL_DOMAIN,
   evaluatePasswordStrength,
   isValidExternalEmail,
   validateBirthDate,
+  validatePhoneNumber,
   validateUsername,
   type AccountType,
   type GenderOption,
 } from '../lib/authCore';
-import { apiRequest, setSessionToken, translateError, type PublicUser } from '../lib/apiClient';
-import { DICTIONARY, MONTHS, type Locale } from '../lib/i18n';
+import {
+  apiRequest,
+  setSessionToken,
+  translateError,
+  type PhoneOtpDeliveryChannel,
+  type PhoneVerificationCategory,
+  type PhoneVerificationMethodsConfig,
+  type PublicUser,
+  type ReverseOtpChannel,
+  type SocialConfigResponse,
+} from '../lib/apiClient';
+import { DICTIONARY, type Locale, MONTHS } from '../lib/i18n';
+import {
+  getActiveOtpDeliveryChannels,
+  getActivePhoneVerificationCategories,
+  getActiveReverseOtpChannels,
+} from '../lib/socialOAuth';
 import { AuthShell } from './AuthShell';
+import { PhoneNumberInput } from './PhoneNumberInput';
+import { TurnstileWidget } from './TurnstileWidget';
 import {
   ErrorBanner,
   FloatingInput,
@@ -59,12 +90,64 @@ export function RegisterFlow({
   const [customGender, setCustomGender] = useState('');
   const [whyModalOpen, setWhyModalOpen] = useState(false);
 
-  // Step 3: Existing external email verification (REQUIRED before @imy.li)
+  // Step 3: VK-style dual contact verification (External Email OR Secret-Gated 3-Category Phone Verification) + Turnstile
+  const [phoneVerifConfig, setPhoneVerifConfig] = useState<PhoneVerificationMethodsConfig>({
+    otp: { whatsapp: false, telegram: false, sms: false, voiceCall: false, anyEnabled: false },
+    missedCall: { enabled: false },
+    reverseOtp: { whatsapp: false, telegram: false, sms: false, anyEnabled: false },
+    anyEnabled: false,
+    simulationMode: false,
+  });
+  const [verifyMethod, setVerifyMethod] = useState<'email' | 'phone'>('email');
   const [existingEmail, setExistingEmail] = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [phoneCategory, setPhoneCategory] = useState<PhoneVerificationCategory>('otp');
+  const [phoneOtpChannel, setPhoneOtpChannel] = useState<PhoneOtpDeliveryChannel>('whatsapp');
+  const [reverseChannel, setReverseChannel] = useState<ReverseOtpChannel>('whatsapp');
   const [otpSent, setOtpSent] = useState(false);
   const [otpCode, setOtpCode] = useState('');
   const [previewCode, setPreviewCode] = useState<string | null>(null);
+  const [missedCallSent, setMissedCallSent] = useState(false);
+  const [missedCallMeta, setMissedCallMeta] = useState<{
+    digitsLength: number;
+    maskedCallerPrefix: string;
+    previewCallerId?: string;
+  } | null>(null);
+  const [reverseSession, setReverseSession] = useState<{
+    sessionId: string;
+    code: string;
+    channel: ReverseOtpChannel;
+    destination: string;
+    deepLink: string;
+    simulationMode?: boolean;
+  } | null>(null);
+  const [copiedReverseCode, setCopiedReverseCode] = useState(false);
   const [emailVerificationToken, setEmailVerificationToken] = useState('');
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string>(
+    () => (import.meta.env.VITE_TURNSTILE_SITE_KEY || '').trim()
+  );
+  const [turnstileRequired, setTurnstileRequired] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+
+  const activePhoneCategories = getActivePhoneVerificationCategories(phoneVerifConfig);
+  const phoneRegEnabled = activePhoneCategories.length > 0;
+  const activeOtpChannels = getActiveOtpDeliveryChannels(phoneVerifConfig);
+  const activeReverseChannels = getActiveReverseOtpChannels(phoneVerifConfig);
+
+  const effectiveVerifyMethod: 'email' | 'phone' =
+    verifyMethod === 'phone' && phoneRegEnabled ? 'phone' : 'email';
+  const effectivePhoneCategory: PhoneVerificationCategory = activePhoneCategories.includes(
+    phoneCategory
+  )
+    ? phoneCategory
+    : activePhoneCategories[0] ?? 'otp';
+  const effectiveOtpChannel: PhoneOtpDeliveryChannel = activeOtpChannels.includes(phoneOtpChannel)
+    ? phoneOtpChannel
+    : activeOtpChannels[0] ?? 'whatsapp';
+  const effectiveReverseChannel: ReverseOtpChannel = activeReverseChannels.includes(reverseChannel)
+    ? reverseChannel
+    : activeReverseChannels[0] ?? 'whatsapp';
 
   // Step 4: Username & reserved @imy.li (optional VZ Mail opt-in)
   const [suggestions, setSuggestions] = useState<Array<{ username: string; vzMail: string }>>([]);
@@ -83,12 +166,107 @@ export function RegisterFlow({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Step 6: 12-word recovery phrase
+  // Step 6: 12-word recovery phrase + mandatory 3-word verification challenge
   const [recoveryWords, setRecoveryWords] = useState<string[]>([]);
+  const [recoveryChallengeIndices, setRecoveryChallengeIndices] = useState<number[]>([0, 4, 10]);
+  const [recoveryAnswers, setRecoveryAnswers] = useState<Record<number, string>>({});
   const [copiedPhrase, setCopiedPhrase] = useState(false);
   const [phraseConfirmed, setPhraseConfirmed] = useState(false);
 
   const chosenUsername = selectedMode === 'custom' ? customUsername : selectedMode;
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const res = await apiRequest<SocialConfigResponse>('/api/auth/social/config');
+      if (!active || !res.ok) return;
+      const serverSiteKey = (res.data.turnstileSiteKey || '').trim();
+      if (serverSiteKey) {
+        setTurnstileSiteKey(serverSiteKey);
+      }
+      setTurnstileRequired(Boolean(res.data.turnstileRequired));
+      const nextPhoneConfig: PhoneVerificationMethodsConfig | null = res.data.phoneVerification
+        ? res.data.phoneVerification
+        : res.data.phoneChannels
+          ? {
+              otp: {
+                whatsapp: res.data.phoneChannels.whatsapp,
+                telegram: res.data.phoneChannels.telegram,
+                sms: res.data.phoneChannels.sms,
+                voiceCall: false,
+                anyEnabled: res.data.phoneChannels.anyEnabled,
+              },
+              missedCall: { enabled: false },
+              reverseOtp: { whatsapp: false, telegram: false, sms: false, anyEnabled: false },
+              anyEnabled: res.data.phoneChannels.anyEnabled,
+              simulationMode: res.data.phoneChannels.simulationMode,
+            }
+          : null;
+
+      if (nextPhoneConfig) {
+        setPhoneVerifConfig(nextPhoneConfig);
+        const cats = getActivePhoneVerificationCategories(nextPhoneConfig);
+        if (cats.length > 0) {
+          setPhoneCategory((prev) => (cats.includes(prev) ? prev : cats[0]));
+        }
+        const otpChs = getActiveOtpDeliveryChannels(nextPhoneConfig);
+        if (otpChs.length > 0) {
+          setPhoneOtpChannel((prev) => (otpChs.includes(prev) ? prev : otpChs[0]));
+        }
+        const revChs = getActiveReverseOtpChannels(nextPhoneConfig);
+        if (revChs.length > 0) {
+          setReverseChannel((prev) => (revChs.includes(prev) ? prev : revChs[0]));
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Automatic quiet polling while waiting for an inbound Reverse OTP webhook confirmation
+  useEffect(() => {
+    if (
+      step !== 'verify_email' ||
+      effectiveVerifyMethod !== 'phone' ||
+      effectivePhoneCategory !== 'reverse_otp' ||
+      !reverseSession?.sessionId
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      if (cancelled) return;
+      const res = await apiRequest<{
+        ok: boolean;
+        status?: 'pending' | 'verified';
+        verificationToken?: string;
+        emailVerificationToken?: string;
+        recoveryPhrasePreview?: string[];
+        recoveryChallengeIndices?: number[];
+      }>('/api/auth/register/phone-reverse/status', {
+        method: 'POST',
+        body: { sessionId: reverseSession.sessionId },
+      });
+      if (cancelled || !res.ok || res.data.status !== 'verified') return;
+      const tok = res.data.verificationToken || res.data.emailVerificationToken;
+      if (!tok) return;
+      setEmailVerificationToken(tok);
+      if (res.data.recoveryPhrasePreview) {
+        setRecoveryWords(res.data.recoveryPhrasePreview);
+      }
+      if (res.data.recoveryChallengeIndices?.length) {
+        setRecoveryChallengeIndices(res.data.recoveryChallengeIndices);
+      }
+      setRecoveryAnswers({});
+      setStep('username');
+    };
+    const timer = window.setInterval(poll, 3500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [step, effectiveVerifyMethod, effectivePhoneCategory, reverseSession?.sessionId]);
 
   useEffect(() => {
     if (step !== 'username') return;
@@ -184,6 +362,25 @@ export function RegisterFlow({
     setStep('verify_email');
   }
 
+  function resetPhoneChallengeState() {
+    setError('');
+    setOtpSent(false);
+    setOtpCode('');
+    setPreviewCode(null);
+    setMissedCallSent(false);
+    setMissedCallMeta(null);
+    setReverseSession(null);
+    setCopiedReverseCode(false);
+  }
+
+  function handleSwitchVerifyMethod(next: 'email' | 'phone') {
+    if (next === effectiveVerifyMethod) return;
+    setVerifyMethod(next);
+    resetPhoneChallengeState();
+    setTurnstileToken('');
+    setTurnstileResetKey((k) => k + 1);
+  }
+
   async function handleSendEmailOtp(e?: React.FormEvent) {
     if (e) e.preventDefault();
     setError('');
@@ -192,22 +389,33 @@ export function RegisterFlow({
       setError(translateError(check.reason, locale));
       return;
     }
+    if ((turnstileRequired || Boolean(turnstileSiteKey)) && !turnstileToken) {
+      setError(translateError('TURNSTILE_REQUIRED', locale));
+      return;
+    }
     setLoading(true);
     const res = await apiRequest<{ ok: boolean; email?: string; previewCode?: string }>(
       '/api/auth/register/email-otp/send',
       {
         method: 'POST',
-        body: { email: check.normalized },
+        body: {
+          email: check.normalized,
+          ...(turnstileToken ? { turnstileToken } : {}),
+        },
       }
     );
     setLoading(false);
     if (!res.ok) {
+      setTurnstileToken('');
+      setTurnstileResetKey((k) => k + 1);
       setError(translateError(res.data.error, locale));
       return;
     }
     setExistingEmail(check.normalized);
     setOtpSent(true);
     setPreviewCode(res.data.previewCode ?? null);
+    setTurnstileToken('');
+    setTurnstileResetKey((k) => k + 1);
   }
 
   async function handleVerifyEmailOtp(e: React.FormEvent) {
@@ -220,22 +428,303 @@ export function RegisterFlow({
     setLoading(true);
     const res = await apiRequest<{
       ok: boolean;
+      verificationToken?: string;
       emailVerificationToken?: string;
       recoveryPhrasePreview?: string[];
+      recoveryChallengeIndices?: number[];
     }>('/api/auth/register/email-otp/verify', {
       method: 'POST',
       body: { email: existingEmail, code: otpCode.trim() },
     });
     setLoading(false);
-    if (!res.ok || !res.data.emailVerificationToken) {
+    const tok = res.data.verificationToken || res.data.emailVerificationToken;
+    if (!res.ok || !tok) {
       setError(translateError(res.data.error, locale));
       return;
     }
-    setEmailVerificationToken(res.data.emailVerificationToken);
+    setEmailVerificationToken(tok);
     if (res.data.recoveryPhrasePreview) {
       setRecoveryWords(res.data.recoveryPhrasePreview);
     }
+    if (res.data.recoveryChallengeIndices?.length) {
+      setRecoveryChallengeIndices(res.data.recoveryChallengeIndices);
+    }
+    setRecoveryAnswers({});
     setStep('username');
+  }
+
+  function applyPhoneVerificationSuccess(data: {
+    verificationToken?: string;
+    emailVerificationToken?: string;
+    recoveryPhrasePreview?: string[];
+    recoveryChallengeIndices?: number[];
+  }): boolean {
+    const tok = data.verificationToken || data.emailVerificationToken;
+    if (!tok) return false;
+    setEmailVerificationToken(tok);
+    if (data.recoveryPhrasePreview) {
+      setRecoveryWords(data.recoveryPhrasePreview);
+    }
+    if (data.recoveryChallengeIndices?.length) {
+      setRecoveryChallengeIndices(data.recoveryChallengeIndices);
+    }
+    setRecoveryAnswers({});
+    setStep('username');
+    return true;
+  }
+
+  async function handleSendPhoneOtp(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    setError('');
+    const check = validatePhoneNumber(phoneNumber);
+    if (!check.valid) {
+      setError(translateError('INVALID_PHONE', locale));
+      return;
+    }
+    if ((turnstileRequired || Boolean(turnstileSiteKey)) && !turnstileToken) {
+      setError(translateError('TURNSTILE_REQUIRED', locale));
+      return;
+    }
+    setLoading(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      phone?: string;
+      channel?: PhoneOtpDeliveryChannel;
+      previewCode?: string;
+    }>('/api/auth/register/phone-otp/send', {
+      method: 'POST',
+      body: {
+        phone: check.normalized,
+        channel: effectiveOtpChannel,
+        ...(turnstileToken ? { turnstileToken } : {}),
+      },
+    });
+    setLoading(false);
+    if (!res.ok) {
+      setTurnstileToken('');
+      setTurnstileResetKey((k) => k + 1);
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+    setPhoneNumber(res.data.phone || check.normalized);
+    if (res.data.channel) {
+      setPhoneOtpChannel(res.data.channel);
+    }
+    setOtpSent(true);
+    setPreviewCode(res.data.previewCode ?? null);
+    setTurnstileToken('');
+    setTurnstileResetKey((k) => k + 1);
+  }
+
+  async function handleVerifyPhoneOtp(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    if (!otpCode.trim()) {
+      setError(translateError('INVALID_CODE', locale));
+      return;
+    }
+    setLoading(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      verificationToken?: string;
+      emailVerificationToken?: string;
+      recoveryPhrasePreview?: string[];
+      recoveryChallengeIndices?: number[];
+    }>('/api/auth/register/phone-otp/verify', {
+      method: 'POST',
+      body: { phone: phoneNumber, code: otpCode.trim() },
+    });
+    setLoading(false);
+    if (!res.ok || !applyPhoneVerificationSuccess(res.data)) {
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+  }
+
+  async function handleSendMissedCall(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    setError('');
+    const check = validatePhoneNumber(phoneNumber);
+    if (!check.valid) {
+      setError(translateError('INVALID_PHONE', locale));
+      return;
+    }
+    if ((turnstileRequired || Boolean(turnstileSiteKey)) && !turnstileToken) {
+      setError(translateError('TURNSTILE_REQUIRED', locale));
+      return;
+    }
+    setLoading(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      phone?: string;
+      digitsLength?: number;
+      maskedCallerPrefix?: string;
+      previewCallerId?: string;
+      previewCode?: string;
+    }>('/api/auth/register/phone-missed-call/send', {
+      method: 'POST',
+      body: {
+        phone: check.normalized,
+        ...(turnstileToken ? { turnstileToken } : {}),
+      },
+    });
+    setLoading(false);
+    if (!res.ok) {
+      setTurnstileToken('');
+      setTurnstileResetKey((k) => k + 1);
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+    setPhoneNumber(res.data.phone || check.normalized);
+    setMissedCallSent(true);
+    setMissedCallMeta({
+      digitsLength: res.data.digitsLength || 4,
+      maskedCallerPrefix: res.data.maskedCallerPrefix || '+6221••••••',
+      previewCallerId: res.data.previewCallerId,
+    });
+    setPreviewCode(res.data.previewCode ?? null);
+    setOtpCode('');
+    setTurnstileToken('');
+    setTurnstileResetKey((k) => k + 1);
+  }
+
+  async function handleVerifyMissedCall(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    const cleanDigits = otpCode.replace(/[^0-9]/g, '');
+    if (cleanDigits.length < 4 || cleanDigits.length > 6) {
+      setError(translateError('INVALID_CODE', locale));
+      return;
+    }
+    setLoading(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      verificationToken?: string;
+      emailVerificationToken?: string;
+      recoveryPhrasePreview?: string[];
+      recoveryChallengeIndices?: number[];
+    }>('/api/auth/register/phone-missed-call/verify', {
+      method: 'POST',
+      body: { phone: phoneNumber, code: cleanDigits },
+    });
+    setLoading(false);
+    if (!res.ok || !applyPhoneVerificationSuccess(res.data)) {
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+  }
+
+  async function handleStartReverseOtp(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    setError('');
+    const check = validatePhoneNumber(phoneNumber);
+    if (!check.valid) {
+      setError(translateError('INVALID_PHONE', locale));
+      return;
+    }
+    if ((turnstileRequired || Boolean(turnstileSiteKey)) && !turnstileToken) {
+      setError(translateError('TURNSTILE_REQUIRED', locale));
+      return;
+    }
+    setLoading(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      sessionId?: string;
+      code?: string;
+      channel?: ReverseOtpChannel;
+      destination?: string;
+      deepLink?: string;
+      simulationMode?: boolean;
+    }>('/api/auth/register/phone-reverse/start', {
+      method: 'POST',
+      body: {
+        phone: check.normalized,
+        channel: effectiveReverseChannel,
+        ...(turnstileToken ? { turnstileToken } : {}),
+      },
+    });
+    setLoading(false);
+    if (!res.ok || !res.data.sessionId || !res.data.code || !res.data.deepLink) {
+      setTurnstileToken('');
+      setTurnstileResetKey((k) => k + 1);
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+    setPhoneNumber(check.normalized);
+    if (res.data.channel) {
+      setReverseChannel(res.data.channel);
+    }
+    setReverseSession({
+      sessionId: res.data.sessionId,
+      code: res.data.code,
+      channel: res.data.channel || effectiveReverseChannel,
+      destination: res.data.destination || '',
+      deepLink: res.data.deepLink,
+      simulationMode: Boolean(res.data.simulationMode),
+    });
+    setCopiedReverseCode(false);
+    setTurnstileToken('');
+    setTurnstileResetKey((k) => k + 1);
+  }
+
+  async function handleCheckReverseOtpStatus(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    if (!reverseSession?.sessionId) return;
+    setError('');
+    setLoading(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      status?: 'pending' | 'verified';
+      verificationToken?: string;
+      emailVerificationToken?: string;
+      recoveryPhrasePreview?: string[];
+      recoveryChallengeIndices?: number[];
+    }>('/api/auth/register/phone-reverse/status', {
+      method: 'POST',
+      body: { sessionId: reverseSession.sessionId },
+    });
+    setLoading(false);
+    if (!res.ok) {
+      setError(translateError(res.data.error, locale));
+      return;
+    }
+    if (res.data.status !== 'verified') {
+      setError(translateError('REVERSE_OTP_PENDING', locale));
+      return;
+    }
+    if (!applyPhoneVerificationSuccess(res.data)) {
+      setError(translateError(res.data.error, locale));
+    }
+  }
+
+  async function handleSimulateReverseOtpLocal() {
+    if (!reverseSession?.sessionId || !reverseSession.simulationMode) return;
+    setError('');
+    setLoading(true);
+    const simRes = await apiRequest<{ ok: boolean }>('/api/auth/register/phone-reverse/simulate', {
+      method: 'POST',
+      body: { sessionId: reverseSession.sessionId },
+    });
+    if (!simRes.ok) {
+      setLoading(false);
+      setError(translateError(simRes.data.error, locale));
+      return;
+    }
+    const statusRes = await apiRequest<{
+      ok: boolean;
+      status?: 'pending' | 'verified';
+      verificationToken?: string;
+      emailVerificationToken?: string;
+      recoveryPhrasePreview?: string[];
+      recoveryChallengeIndices?: number[];
+    }>('/api/auth/register/phone-reverse/status', {
+      method: 'POST',
+      body: { sessionId: reverseSession.sessionId },
+    });
+    setLoading(false);
+    if (!statusRes.ok || !applyPhoneVerificationSuccess(statusRes.data)) {
+      setError(translateError(statusRes.data.error, locale));
+    }
   }
 
   async function handleUsernameNext(e: React.FormEvent) {
@@ -279,20 +768,37 @@ export function RegisterFlow({
 
   async function handleCompleteRegistration(enableRecoveryPhrase: boolean) {
     setError('');
-    if (enableRecoveryPhrase && !phraseConfirmed) {
-      setError(
-        locale === 'id'
-          ? 'Centang kotak konfirmasi setelah Anda menyimpan 12 kata pemulihan.'
-          : 'Confirm that you have saved your 12 recovery words first.'
-      );
-      return;
+    const phraseAnswerPayload = recoveryChallengeIndices.map((idx) => ({
+      index: idx,
+      word: (recoveryAnswers[idx] || '').trim().toLowerCase(),
+    }));
+
+    if (enableRecoveryPhrase) {
+      if (phraseAnswerPayload.some((a) => !a.word)) {
+        setError(
+          locale === 'id'
+            ? 'Isi ketiga kata verifikasi terlebih dahulu untuk memastikan frasa 12 kata sudah Anda catat.'
+            : 'Fill in all three verification words to confirm you saved your 12-word phrase.'
+        );
+        return;
+      }
+      if (!phraseConfirmed) {
+        setError(
+          locale === 'id'
+            ? 'Centang kotak konfirmasi setelah Anda menyimpan 12 kata pemulihan.'
+            : 'Confirm that you have saved your 12 recovery words first.'
+        );
+        return;
+      }
     }
+
     setLoading(true);
     const res = await apiRequest<{ ok: boolean; token?: string; user?: PublicUser }>(
       '/api/auth/register/complete',
       {
         method: 'POST',
         body: {
+          verificationToken: emailVerificationToken,
           emailVerificationToken,
           firstName: firstName.trim(),
           middleName: middleName.trim(),
@@ -306,8 +812,8 @@ export function RegisterFlow({
           accountType,
           username: chosenUsername,
           password,
-          recoveryPhraseWords: enableRecoveryPhrase ? recoveryWords : undefined,
           enableRecoveryPhrase,
+          recoveryPhraseAnswers: enableRecoveryPhrase ? phraseAnswerPayload : undefined,
           activateVzMail,
           vzMailConsentAccepted: activateVzMail,
         },
@@ -330,13 +836,45 @@ export function RegisterFlow({
     name: { title: t.signupNameTitle, subtitle: t.signupNameSubtitle },
     basic: { title: t.signupBasicTitle, subtitle: t.signupBasicSubtitle },
     verify_email: {
-      title: t.signupVerifyEmailTitle,
-      subtitle: t.signupVerifyEmailSubtitle,
+      title: phoneRegEnabled ? t.signupVerifyContactTitle : t.signupVerifyEmailTitle,
+      subtitle: phoneRegEnabled ? t.signupVerifyContactSubtitle : t.signupVerifyEmailSubtitle,
     },
     username: { title: t.signupUsernameTitle, subtitle: t.signupUsernameSubtitle },
     password: { title: t.signupPasswordTitle, subtitle: t.signupPasswordSubtitle },
     recovery: { title: t.signupRecoveryTitle, subtitle: t.signupRecoverySubtitle },
   };
+
+  const otpChannelLabels: Record<PhoneOtpDeliveryChannel, string> = {
+    whatsapp: 'WhatsApp',
+    telegram: 'Telegram',
+    sms: 'SMS',
+    voice_call: t.phoneChannelVoiceCall,
+  };
+
+  const reverseChannelLabels: Record<ReverseOtpChannel, string> = {
+    whatsapp: 'WhatsApp',
+    telegram: 'Telegram',
+    sms: 'SMS',
+  };
+
+  const phoneCategoryLabels: Record<PhoneVerificationCategory, string> = {
+    otp: t.phoneCatOtp,
+    missed_call: t.phoneCatMissedCall,
+    reverse_otp: t.phoneCatReverseOtp,
+  };
+
+  const isPhoneChallengeActive =
+    effectiveVerifyMethod === 'phone' &&
+    ((effectivePhoneCategory === 'otp' && otpSent) ||
+      (effectivePhoneCategory === 'missed_call' && missedCallSent) ||
+      (effectivePhoneCategory === 'reverse_otp' && Boolean(reverseSession)));
+
+  const safeReverseDeepLink =
+    reverseSession?.deepLink &&
+    (reverseSession.deepLink.startsWith('https://') ||
+      reverseSession.deepLink.startsWith('sms:'))
+      ? reverseSession.deepLink
+      : null;
 
   const stepNumber: Record<RegStep, number> = {
     name: 1,
@@ -514,38 +1052,283 @@ export function RegisterFlow({
         </form>
       )}
 
-      {/* STEP 3: Mandatory Existing External Email Verification BEFORE @imy.li */}
+      {/* STEP 3: VK-style Contact Verification (External Email OR Secret-Gated 3-Category Phone Verification) */}
       {step === 'verify_email' && (
         <form
-          onSubmit={otpSent ? handleVerifyEmailOtp : handleSendEmailOtp}
+          onSubmit={
+            effectiveVerifyMethod === 'email'
+              ? otpSent
+                ? handleVerifyEmailOtp
+                : handleSendEmailOtp
+              : effectivePhoneCategory === 'missed_call'
+                ? missedCallSent
+                  ? handleVerifyMissedCall
+                  : handleSendMissedCall
+                : effectivePhoneCategory === 'reverse_otp'
+                  ? reverseSession
+                    ? handleCheckReverseOtpStatus
+                    : handleStartReverseOtp
+                  : otpSent
+                    ? handleVerifyPhoneOtp
+                    : handleSendPhoneOtp
+          }
           className="space-y-4"
         >
           <ErrorBanner message={error} />
 
-          <FloatingInput
-            label={t.existingEmailLabel}
-            type="email"
-            value={existingEmail}
-            onChange={(e) => {
-              setExistingEmail(e.target.value);
-              if (otpSent) {
-                setOtpSent(false);
-                setOtpCode('');
-                setPreviewCode(null);
+          {/* VK-style dual method switcher — ONLY rendered when at least one phone verification method is configured */}
+          {phoneRegEnabled && (
+            <div
+              role="tablist"
+              aria-label={
+                locale === 'id'
+                  ? 'Metode verifikasi pendaftaran'
+                  : 'Registration verification method'
               }
-            }}
-            helperText={!otpSent ? t.existingEmailHint : undefined}
-            autoComplete="email"
-            autoFocus
-            required
-          />
+              className="grid grid-cols-2 gap-1 rounded-xl border border-[#E0E2E0] bg-[#F8FAFD] p-1"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveVerifyMethod === 'email'}
+                onClick={() => handleSwitchVerifyMethod('email')}
+                disabled={loading}
+                className={`flex min-h-[40px] items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                  effectiveVerifyMethod === 'email'
+                    ? 'bg-white text-[#0B57D0] shadow-xs'
+                    : 'text-[#444746] hover:text-[#1F1F1F]'
+                }`}
+              >
+                <Mail className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{t.verifyTabEmail}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveVerifyMethod === 'phone'}
+                onClick={() => handleSwitchVerifyMethod('phone')}
+                disabled={loading}
+                className={`flex min-h-[40px] items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                  effectiveVerifyMethod === 'phone'
+                    ? 'bg-white text-[#0B57D0] shadow-xs'
+                    : 'text-[#444746] hover:text-[#1F1F1F]'
+                }`}
+              >
+                <Phone className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{t.verifyTabPhone}</span>
+              </button>
+            </div>
+          )}
 
-          {otpSent && (
+          {effectiveVerifyMethod === 'email' ? (
+            <FloatingInput
+              label={t.existingEmailLabel}
+              type="email"
+              value={existingEmail}
+              onChange={(e) => {
+                setExistingEmail(e.target.value);
+                if (otpSent) {
+                  setOtpSent(false);
+                  setOtpCode('');
+                  setPreviewCode(null);
+                }
+              }}
+              helperText={!otpSent ? t.existingEmailHint : undefined}
+              autoComplete="email"
+              autoFocus
+              required
+            />
+          ) : (
+            <div className="space-y-3.5">
+              {/* 3-Category Phone Verification Selector (secret-gated: only active categories appear) */}
+              {activePhoneCategories.length > 1 && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-[#444746]">{t.phoneCategoryLabel}</p>
+                  <div
+                    role="tablist"
+                    aria-label={t.phoneCategoryLabel}
+                    className={`grid gap-1 rounded-xl border border-[#E0E2E0] bg-[#F8FAFD] p-1 ${
+                      activePhoneCategories.length === 3 ? 'grid-cols-3' : 'grid-cols-2'
+                    }`}
+                  >
+                    {activePhoneCategories.map((cat) => {
+                      const active = effectivePhoneCategory === cat;
+                      const CatIcon =
+                        cat === 'otp'
+                          ? MessageSquare
+                          : cat === 'missed_call'
+                            ? PhoneIncoming
+                            : Send;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => {
+                            if (cat === effectivePhoneCategory) return;
+                            setPhoneCategory(cat);
+                            resetPhoneChallengeState();
+                            setTurnstileToken('');
+                            setTurnstileResetKey((k) => k + 1);
+                          }}
+                          disabled={loading}
+                          className={`flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                            active
+                              ? 'bg-white text-[#0B57D0] shadow-xs'
+                              : 'text-[#444746] hover:text-[#1F1F1F]'
+                          }`}
+                        >
+                          <CatIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{phoneCategoryLabels[cat]}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Category 1 (OTP): Channel chips (WA / Telegram / SMS / Voice Call) */}
+              {effectivePhoneCategory === 'otp' && activeOtpChannels.length > 1 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-[#444746]">{t.phoneChannelSelectLabel}</p>
+                  <div className="flex flex-wrap gap-2">
+                    {activeOtpChannels.map((ch) => {
+                      const active = effectiveOtpChannel === ch;
+                      const Icon =
+                        ch === 'whatsapp'
+                          ? MessageCircle
+                          : ch === 'telegram'
+                            ? Send
+                            : ch === 'voice_call'
+                              ? PhoneCall
+                              : MessageSquare;
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => {
+                            setPhoneOtpChannel(ch);
+                            resetPhoneChallengeState();
+                          }}
+                          disabled={loading}
+                          className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                            active
+                              ? 'border-[#0B57D0] bg-[#E8F0FE] text-[#0B57D0]'
+                              : 'border-[#C4C7C5] bg-white text-[#444746] hover:bg-[#F8FAFD]'
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>{otpChannelLabels[ch]}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Category 3 (Reverse OTP / Kirim Teks): Channel chips (WA / Telegram / SMS) */}
+              {effectivePhoneCategory === 'reverse_otp' && activeReverseChannels.length > 1 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-[#444746]">{t.reverseOtpChannelLabel}</p>
+                  <div className="flex flex-wrap gap-2">
+                    {activeReverseChannels.map((ch) => {
+                      const active = effectiveReverseChannel === ch;
+                      const Icon =
+                        ch === 'whatsapp'
+                          ? MessageCircle
+                          : ch === 'telegram'
+                            ? Send
+                            : MessageSquare;
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => {
+                            setReverseChannel(ch);
+                            resetPhoneChallengeState();
+                          }}
+                          disabled={loading}
+                          className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                            active
+                              ? 'border-[#0B57D0] bg-[#E8F0FE] text-[#0B57D0]'
+                              : 'border-[#C4C7C5] bg-white text-[#444746] hover:bg-[#F8FAFD]'
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>{reverseChannelLabels[ch]}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <PhoneNumberInput
+                label={t.existingPhoneLabel}
+                locale={locale}
+                value={phoneNumber}
+                onChange={(nextPhone) => {
+                  setPhoneNumber(nextPhone);
+                  if (otpSent || missedCallSent || reverseSession) {
+                    resetPhoneChallengeState();
+                  }
+                }}
+                helperText={
+                  !isPhoneChallengeActive
+                    ? effectivePhoneCategory === 'otp' && activeOtpChannels.length === 1
+                      ? `${t.existingPhoneHint} · ${otpChannelLabels[effectiveOtpChannel]}`
+                      : effectivePhoneCategory === 'reverse_otp' &&
+                          activeReverseChannels.length === 1
+                        ? `${t.existingPhoneHint} · ${t.phoneCatReverseOtp} (${reverseChannelLabels[effectiveReverseChannel]})`
+                        : effectivePhoneCategory === 'missed_call'
+                          ? `${t.existingPhoneHint} · ${t.phoneCatMissedCall}`
+                          : t.existingPhoneHint
+                    : undefined
+                }
+                disabled={loading}
+                autoFocus
+                required
+              />
+            </div>
+          )}
+
+          {/* Turnstile before sending challenge */}
+          {!(effectiveVerifyMethod === 'email' ? otpSent : isPhoneChallengeActive) &&
+            turnstileSiteKey && (
+              <TurnstileWidget
+                siteKey={turnstileSiteKey}
+                locale={locale}
+                resetKey={turnstileResetKey}
+                onToken={(tok) => {
+                  setTurnstileToken(tok);
+                  if (tok) setError('');
+                }}
+                onExpire={() => setTurnstileToken('')}
+                onError={() => setTurnstileToken('')}
+              />
+            )}
+
+          {/* Active challenge: Email OTP or Phone Category 1 (OTP / Voice Call) */}
+          {((effectiveVerifyMethod === 'email' && otpSent) ||
+            (effectiveVerifyMethod === 'phone' && effectivePhoneCategory === 'otp' && otpSent)) && (
             <div className="space-y-4 pt-1">
               <div className="flex items-start gap-2.5 rounded-xl border border-[#D3E3FD] bg-[#F5F9FF] px-3.5 py-3 text-sm text-[#1F1F1F]">
-                <MailCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#0B57D0]" />
+                {effectiveVerifyMethod === 'phone' ? (
+                  effectiveOtpChannel === 'voice_call' ? (
+                    <PhoneCall className="mt-0.5 h-4 w-4 shrink-0 text-[#0B57D0]" />
+                  ) : (
+                    <Phone className="mt-0.5 h-4 w-4 shrink-0 text-[#0B57D0]" />
+                  )
+                ) : (
+                  <MailCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#0B57D0]" />
+                )}
                 <div className="space-y-1">
-                  <p>{t.verifyEmailCodeSent(existingEmail)}</p>
+                  <p>
+                    {effectiveVerifyMethod === 'phone'
+                      ? t.verifyPhoneCodeSent(phoneNumber, otpChannelLabels[effectiveOtpChannel])
+                      : t.verifyEmailCodeSent(existingEmail)}
+                  </p>
                   {previewCode && (
                     <p className="text-xs text-[#444746]">
                       {locale === 'id' ? 'Kode verifikasi Anda: ' : 'Your verification code: '}
@@ -567,10 +1350,28 @@ export function RegisterFlow({
                 required
               />
 
+              {turnstileSiteKey && (
+                <TurnstileWidget
+                  siteKey={turnstileSiteKey}
+                  locale={locale}
+                  resetKey={turnstileResetKey}
+                  onToken={(tok) => {
+                    setTurnstileToken(tok);
+                    if (tok) setError('');
+                  }}
+                  onExpire={() => setTurnstileToken('')}
+                  onError={() => setTurnstileToken('')}
+                />
+              )}
+
               <div className="flex justify-start">
                 <button
                   type="button"
-                  onClick={() => handleSendEmailOtp()}
+                  onClick={() =>
+                    effectiveVerifyMethod === 'phone'
+                      ? handleSendPhoneOtp()
+                      : handleSendEmailOtp()
+                  }
                   disabled={loading}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0B57D0] hover:underline"
                 >
@@ -581,12 +1382,191 @@ export function RegisterFlow({
             </div>
           )}
 
+          {/* Active challenge: Phone Category 2 (Missed Call / Flash Call) */}
+          {effectiveVerifyMethod === 'phone' &&
+            effectivePhoneCategory === 'missed_call' &&
+            missedCallSent &&
+            missedCallMeta && (
+              <div className="space-y-4 pt-1">
+                <div className="flex items-start gap-2.5 rounded-xl border border-[#D3E3FD] bg-[#F5F9FF] px-3.5 py-3 text-sm text-[#1F1F1F]">
+                  <PhoneIncoming className="mt-0.5 h-4 w-4 shrink-0 text-[#0B57D0]" />
+                  <div className="space-y-1">
+                    <p>
+                      {t.missedCallSentBanner(
+                        phoneNumber,
+                        missedCallMeta.digitsLength,
+                        missedCallMeta.maskedCallerPrefix
+                      )}
+                    </p>
+                    {previewCode && (
+                      <p className="text-xs text-[#444746]">
+                        {locale === 'id' ? 'Simulasi pemanggil: ' : 'Simulated caller ID: '}
+                        <strong className="font-mono font-semibold text-[#0B57D0] tabular-nums">
+                          {missedCallMeta.previewCallerId || previewCode}
+                        </strong>
+                        <span className="ml-1.5 text-[#5F6368]">
+                          ({locale === 'id' ? 'digit terakhir' : 'last digits'}:{' '}
+                          <span className="font-mono font-semibold text-[#1F1F1F]">
+                            {previewCode}
+                          </span>
+                          )
+                        </span>
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <FloatingInput
+                  label={t.missedCallDigitsLabel(missedCallMeta.digitsLength)}
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, ''))}
+                  className="font-mono tracking-[0.2em] tabular-nums"
+                  required
+                />
+
+                {turnstileSiteKey && (
+                  <TurnstileWidget
+                    siteKey={turnstileSiteKey}
+                    locale={locale}
+                    resetKey={turnstileResetKey}
+                    onToken={(tok) => {
+                      setTurnstileToken(tok);
+                      if (tok) setError('');
+                    }}
+                    onExpire={() => setTurnstileToken('')}
+                    onError={() => setTurnstileToken('')}
+                  />
+                )}
+
+                <div className="flex justify-start">
+                  <button
+                    type="button"
+                    onClick={() => handleSendMissedCall()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0B57D0] hover:underline"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>{t.sendMissedCallBtn}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {/* Active challenge: Phone Category 3 (Reverse OTP / Kirim Teks via WA, Telegram Bot, SMS) */}
+          {effectiveVerifyMethod === 'phone' &&
+            effectivePhoneCategory === 'reverse_otp' &&
+            reverseSession && (
+              <div className="space-y-3.5 pt-1">
+                <div className="space-y-3 rounded-xl border border-[#D3E3FD] bg-[#F5F9FF] px-4 py-3.5 text-sm text-[#1F1F1F]">
+                  <p className="leading-relaxed">
+                    {t.reverseOtpInstructions(
+                      reverseSession.code,
+                      reverseSession.destination,
+                      reverseChannelLabels[reverseSession.channel]
+                    )}
+                  </p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#C4D7FA] bg-white px-3.5 py-2.5">
+                    <span className="font-mono text-base font-semibold tracking-[0.14em] text-[#0B57D0] tabular-nums">
+                      {reverseSession.code}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(reverseSession.code);
+                        } catch {
+                          // fallback silent
+                        }
+                        setCopiedReverseCode(true);
+                        window.setTimeout(() => setCopiedReverseCode(false), 2000);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#C4C7C5] px-3 py-1 text-xs font-medium text-[#1F1F1F] transition-colors hover:bg-[#F0F4F9]"
+                    >
+                      {copiedReverseCode ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#146C2E]" />
+                          <span>{t.copiedWords}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>{locale === 'id' ? 'Salin kode' : 'Copy code'}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {safeReverseDeepLink && (
+                    <a
+                      href={safeReverseDeepLink}
+                      target={safeReverseDeepLink.startsWith('https://') ? '_blank' : undefined}
+                      rel={
+                        safeReverseDeepLink.startsWith('https://')
+                          ? 'noopener noreferrer'
+                          : undefined
+                      }
+                      className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-full border border-[#0B57D0] bg-white px-4 py-2 text-sm font-medium text-[#0B57D0] transition-colors hover:bg-[#E8F0FE]"
+                    >
+                      <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>
+                        {t.reverseOtpOpenAppBtn(reverseChannelLabels[reverseSession.channel])}
+                      </span>
+                    </a>
+                  )}
+
+                  {reverseSession.simulationMode && (
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={handleSimulateReverseOtpLocal}
+                        disabled={loading}
+                        className="text-xs font-medium text-[#0B57D0] hover:underline"
+                      >
+                        {locale === 'id'
+                          ? 'Simulasikan pesan diterima (Pratinjau lokal)'
+                          : 'Simulate inbound message (Local preview)'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex justify-start">
+                  <button
+                    type="button"
+                    onClick={() => handleStartReverseOtp()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0B57D0] hover:underline"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>{t.reverseOtpStartBtn}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
           <div className="flex items-center justify-between pt-4">
             <TextButton onClick={() => setStep('basic')} disabled={loading}>
               {t.back}
             </TextButton>
             <PrimaryButton type="submit" loading={loading}>
-              {otpSent ? t.next : t.sendCode}
+              {effectiveVerifyMethod === 'email'
+                ? otpSent
+                  ? t.next
+                  : t.sendCode
+                : effectivePhoneCategory === 'missed_call'
+                  ? missedCallSent
+                    ? t.next
+                    : t.sendMissedCallBtn
+                  : effectivePhoneCategory === 'reverse_otp'
+                    ? reverseSession
+                      ? t.reverseOtpCheckStatusBtn
+                      : t.reverseOtpStartBtn
+                    : otpSent
+                      ? t.next
+                      : t.sendCode}
             </PrimaryButton>
           </div>
         </form>
@@ -835,6 +1815,33 @@ export function RegisterFlow({
                 </>
               )}
             </button>
+          </div>
+
+          {/* Mandatory 3-word verification check */}
+          <div className="space-y-3 rounded-xl border border-[#E0E2E0] bg-[#F8FAFD] p-3.5">
+            <p className="text-xs font-medium text-[#1F1F1F]">
+              {locale === 'id'
+                ? 'Verifikasi 3 kata berikut untuk memastikan Anda telah mencatat frasa pemulihan:'
+                : 'Verify these 3 words to confirm you have saved your recovery phrase:'}
+            </p>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {recoveryChallengeIndices.map((wordIdx) => (
+                <FloatingInput
+                  key={wordIdx}
+                  label={locale === 'id' ? `Kata #${wordIdx + 1}` : `Word #${wordIdx + 1}`}
+                  value={recoveryAnswers[wordIdx] || ''}
+                  onChange={(e) =>
+                    setRecoveryAnswers((prev) => ({
+                      ...prev,
+                      [wordIdx]: e.target.value.toLowerCase().replace(/\s+/g, ''),
+                    }))
+                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="font-mono"
+                />
+              ))}
+            </div>
           </div>
 
           <label className="flex cursor-pointer items-start gap-2.5 text-sm text-[#1F1F1F]">

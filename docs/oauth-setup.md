@@ -321,6 +321,8 @@ PRAGMA foreign_keys = ON;
 
 ## 17. Panduan Setup Kanal OTP Telepon 2FA (Gratis / Free-Tier)
 
+> **Dokumentasi Lengkap API Nomor Telepon:** Untuk panduan lengkap seluruh 3 kategori (**OTP & Telepon Suara**, **Missed Call / Flash Call**, dan **Kirim Teks / Reverse OTP** beserta webhook & referensi endpoint pendaftaran/pemulihan/2FA), lihat **[`./phone-verification-api.md`](./phone-verification-api.md)**.
+
 Ketiga kanal pengiriman OTP telepon di bawah ini bersifat **opsional** — Anda bebas mengaktifkan salah satu saja (misalnya Telegram saja yang 100% gratis tanpa kuota, atau ditambah WhatsApp Cloud API).
 
 ### 17.1. Telegram Bot API (`TELEGRAM_BOT_TOKEN`) — 100% Gratis Tanpa Batas

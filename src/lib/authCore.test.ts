@@ -35,8 +35,15 @@ import {
   OAUTH_SOCIAL_PROVIDERS,
   PRIMARY_SOCIAL_PROVIDERS,
   buildProviderAuthorizeUrl,
+  buildReverseOtpDeepLink,
+  computeHmacSha256Hex,
+  extractReverseOtpCode,
+  getActiveOtpDeliveryChannels,
   getActivePhoneChannels,
+  getActivePhoneVerificationCategories,
+  getActiveReverseOtpChannels,
   getPhoneChannelsConfig,
+  getPhoneVerificationMethodsConfig,
   getSocialConfigStatus,
   getVisibleExtendedSocialProviders,
   isAnySocialProvider,
@@ -46,6 +53,10 @@ import {
   resolvePreferredPhoneChannel,
   type SocialEnvSource,
 } from './socialOAuth';
+import {
+  filterPhoneCountries,
+  parsePhoneNumber,
+} from './phoneCountries';
 import { isThemeMode, resolveTheme } from './theme';
 import {
   OAUTH_CONTEXT_TTL_MS,
@@ -1009,6 +1020,234 @@ test('origin service resolver maps VZ services accurately, strips callback paths
   clearOriginServiceContext(mockStorage);
   assert.equal(loadOriginServiceContext(mockStorage, now + 1000), null);
 });
+
+test('VK-style phone registration enforces strict secret-gating and normalizes phone identifiers', () => {
+  // Production without phone secrets -> phone registration tab stays completely hidden
+  const noSecrets = getPhoneChannelsConfig({});
+  assert.equal(noSecrets.anyEnabled, false);
+  assert.deepEqual(getActivePhoneChannels(noSecrets), []);
+
+  // Production with only SMS secrets -> only SMS channel appears
+  const smsOnly = getPhoneChannelsConfig({
+    SMS_GATEWAY_URL: 'https://sms.example.com/send',
+    SMS_GATEWAY_API_KEY: 'secret_key_123',
+  });
+  assert.equal(smsOnly.anyEnabled, true);
+  assert.equal(smsOnly.simulationMode, false);
+  assert.deepEqual(getActivePhoneChannels(smsOnly), ['sms']);
+
+  // Production with WhatsApp + SMS -> WhatsApp and SMS appear, Telegram hidden
+  const waAndSms = getPhoneChannelsConfig({
+    WHATSAPP_CLOUD_TOKEN: 'wa_token',
+    WHATSAPP_PHONE_NUMBER_ID: '100200300',
+    SMS_GATEWAY_URL: 'https://sms.example.com/send',
+    SMS_GATEWAY_API_KEY: 'secret_key_123',
+  });
+  assert.deepEqual(getActivePhoneChannels(waAndSms), ['whatsapp', 'sms']);
+
+  // Phone identifier normalization for registration & login lookup
+  assert.deepEqual(validatePhoneNumber('0819-8765-4321'), {
+    valid: true,
+    normalized: '+6281987654321',
+  });
+  assert.deepEqual(validatePhoneNumber('+62 819 8765 4321'), {
+    valid: true,
+    normalized: '+6281987654321',
+  });
+  assert.deepEqual(validatePhoneNumber('+1 415 555 2671'), {
+    valid: true,
+    normalized: '+14155552671',
+  });
+  assert.equal(validatePhoneNumber('budi@gmail.com').valid, false);
+  assert.equal(validatePhoneNumber('budi.santoso').valid, false);
+});
+
+test('3-category phone verification (OTP/Voice, Missed Call, Reverse OTP) enforces strict secret-gating, deep links & HMAC signatures', async () => {
+  // 1. Production with zero secrets -> all 3 categories hidden
+  const emptyProd = getPhoneVerificationMethodsConfig({});
+  assert.equal(emptyProd.anyEnabled, false);
+  assert.equal(emptyProd.simulationMode, false);
+  assert.deepEqual(getActivePhoneVerificationCategories(emptyProd), []);
+  assert.deepEqual(getActiveOtpDeliveryChannels(emptyProd), []);
+  assert.deepEqual(getActiveReverseOtpChannels(emptyProd), []);
+
+  // 2. Production with ONLY Telegram Reverse OTP secrets -> otp (telegram) + reverse_otp (telegram), missed_call hidden
+  const telegramReverseOnly = getPhoneVerificationMethodsConfig({
+    TELEGRAM_BOT_TOKEN: '123456:ABC',
+    TELEGRAM_BOT_USERNAME: 'vz_verify_bot',
+    TELEGRAM_WEBHOOK_SECRET: 'tg_hook_sec_99',
+  });
+  assert.equal(telegramReverseOnly.anyEnabled, true);
+  assert.equal(telegramReverseOnly.missedCall.enabled, false);
+  assert.deepEqual(getActivePhoneVerificationCategories(telegramReverseOnly), ['otp', 'reverse_otp']);
+  assert.deepEqual(getActiveOtpDeliveryChannels(telegramReverseOnly), ['telegram']);
+  assert.deepEqual(getActiveReverseOtpChannels(telegramReverseOnly), ['telegram']);
+
+  // 3. Production with ONLY WhatsApp Reverse OTP (no Cloud token, just inbound number + app secret)
+  const waReverseOnly = getPhoneVerificationMethodsConfig({
+    WHATSAPP_REVERSE_NUMBER: '+6281122334455',
+    WHATSAPP_APP_SECRET: 'meta_app_secret_123',
+  });
+  assert.equal(waReverseOnly.anyEnabled, true);
+  assert.deepEqual(getActivePhoneVerificationCategories(waReverseOnly), ['reverse_otp']);
+  assert.deepEqual(getActiveOtpDeliveryChannels(waReverseOnly), []);
+  assert.deepEqual(getActiveReverseOtpChannels(waReverseOnly), ['whatsapp']);
+
+  // 4. Production with Voice Call OTP + Missed Call + SMS Reverse OTP
+  const voiceAndMissed = getPhoneVerificationMethodsConfig({
+    VOICE_OTP_GATEWAY_URL: 'https://voice.example.com/call',
+    VOICE_OTP_API_KEY: 'v_key',
+    MISSED_CALL_GATEWAY_URL: 'https://citcall.example.com/missed',
+    MISSED_CALL_API_KEY: 'mc_key',
+    SMS_REVERSE_NUMBER: '+6289900011122',
+    REVERSE_OTP_WEBHOOK_SECRET: 'sms_hook_sec',
+  });
+  assert.deepEqual(getActivePhoneVerificationCategories(voiceAndMissed), [
+    'otp',
+    'missed_call',
+    'reverse_otp',
+  ]);
+  assert.deepEqual(getActiveOtpDeliveryChannels(voiceAndMissed), ['voice_call']);
+  assert.deepEqual(getActiveReverseOtpChannels(voiceAndMissed), ['sms']);
+
+  // 5. Local simulation enables all 3 categories and all channels
+  const localAll = getPhoneVerificationMethodsConfig({}, { allowLocalSimulation: true });
+  assert.equal(localAll.simulationMode, true);
+  assert.deepEqual(getActivePhoneVerificationCategories(localAll), [
+    'otp',
+    'missed_call',
+    'reverse_otp',
+  ]);
+  assert.deepEqual(getActiveOtpDeliveryChannels(localAll), [
+    'whatsapp',
+    'telegram',
+    'sms',
+    'voice_call',
+  ]);
+  assert.deepEqual(getActiveReverseOtpChannels(localAll), ['whatsapp', 'telegram', 'sms']);
+
+  // 6. Reverse OTP code extractor handles Telegram /start payloads, lowercase & surrounding text
+  assert.equal(extractReverseOtpCode('/start VZ-482910'), 'VZ-482910');
+  assert.equal(extractReverseOtpCode('Halo kode saya vz482910 ya'), 'VZ-482910');
+  assert.equal(extractReverseOtpCode('Tidak ada kode di sini'), null);
+  assert.equal(extractReverseOtpCode('VZ-12345'), null);
+
+  // 7. Reverse OTP deep-link builders produce safe protocol URLs
+  assert.equal(
+    buildReverseOtpDeepLink('whatsapp', '+62 811-2233-4455', 'VZ-123456'),
+    'https://wa.me/6281122334455?text=VZ-123456'
+  );
+  assert.equal(
+    buildReverseOtpDeepLink('telegram', '@vz_verify_bot', 'VZ-123456'),
+    'https://t.me/vz_verify_bot?start=VZ-123456'
+  );
+  assert.equal(
+    buildReverseOtpDeepLink('sms', '+6289900011122', 'VZ-123456'),
+    'sms:+6289900011122?body=VZ-123456'
+  );
+
+  // 8. WebCrypto HMAC-SHA256 produces deterministic 64-hex digests
+  const digest = await computeHmacSha256Hex('my-webhook-secret', '{"entry":[]}');
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(digest, await computeHmacSha256Hex('my-webhook-secret', '{"entry":[]}'));
+  assert.notEqual(digest, await computeHmacSha256Hex('wrong-secret', '{"entry":[]}'));
+});
+
+test('international phone engine auto-corrects local 08xx, handles US/EU parentheses, switches country, and enforces country regex', () => {
+  // 1. Indonesia WA/Telegram/VK-style local auto-correct (`08...` -> strips leading 0, formats `812-3456-7890`)
+  const idLocal = parsePhoneNumber('0812-3456-7890', 'ID', { interactive: true });
+  assert.equal(idLocal.valid, true);
+  assert.equal(idLocal.country.iso2, 'ID');
+  assert.equal(idLocal.formattedNational, '812-3456-7890');
+  assert.equal(idLocal.e164, '+6281234567890');
+
+  // Redundant dial code paste `6281234567890` in ID mode does NOT double-prefix `+6262...`
+  const idRedundant = parsePhoneNumber('6281234567890', 'ID', { interactive: true });
+  assert.equal(idRedundant.valid, true);
+  assert.equal(idRedundant.formattedNational, '812-3456-7890');
+  assert.equal(idRedundant.e164, '+6281234567890');
+
+  // Indonesian landline with parentheses `(021) 555-1234`
+  const idLandline = parsePhoneNumber('(021) 555-1234', 'ID');
+  assert.equal(idLandline.valid, true);
+  assert.equal(idLandline.e164, '+62215551234');
+
+  // Invalid Indonesian mobile starting with `080...` is rejected by ID regex
+  assert.equal(parsePhoneNumber('08012345678', 'ID').valid, false);
+
+  // 2. US parentheses formats auto-switch from ID -> US and format `(415) 555-2671`
+  const usPlus = parsePhoneNumber('+1 (415) 555-2671', 'ID', { interactive: true });
+  assert.equal(usPlus.valid, true);
+  assert.equal(usPlus.country.iso2, 'US');
+  assert.equal(usPlus.countryDetected, true);
+  assert.equal(usPlus.formattedNational, '(415) 555-2671');
+  assert.equal(usPlus.e164, '+14155552671');
+
+  const usOneParen = parsePhoneNumber('1 (415) 555-2671', 'ID', { interactive: true });
+  assert.equal(usOneParen.valid, true);
+  assert.equal(usOneParen.country.iso2, 'US');
+  assert.equal(usOneParen.e164, '+14155552671');
+
+  const usLocalParen = parsePhoneNumber('(415) 555-2671', 'US', { interactive: true });
+  assert.equal(usLocalParen.valid, true);
+  assert.equal(usLocalParen.formattedNational, '(415) 555-2671');
+  assert.equal(usLocalParen.e164, '+14155552671');
+
+  // Strict NANP regex rejects invalid US area/exchange codes starting with 0 or 1
+  assert.equal(parsePhoneNumber('+1 (015) 555-2671', 'US').valid, false);
+  assert.equal(parsePhoneNumber('+1 (415) 155-2671', 'US').valid, false);
+
+  // 3. UK & Germany parenthesized trunk `(0)` stripped cleanly on paste
+  const ukParen = parsePhoneNumber('+44 (0) 7911 123456', 'ID', { interactive: true });
+  assert.equal(ukParen.valid, true);
+  assert.equal(ukParen.country.iso2, 'GB');
+  assert.equal(ukParen.e164, '+447911123456');
+
+  const deParen = parsePhoneNumber('+49 (0) 151 23456789', 'ID', { interactive: true });
+  assert.equal(deParen.valid, true);
+  assert.equal(deParen.country.iso2, 'DE');
+  assert.equal(deParen.e164, '+4915123456789');
+
+  // 4. International `00` exit prefix (Singapore) & Russian `8 (912) 345-67-89`
+  const sgDoubleZero = parsePhoneNumber('0065 8123 4567', 'ID');
+  assert.equal(sgDoubleZero.valid, true);
+  assert.equal(sgDoubleZero.country.iso2, 'SG');
+  assert.equal(sgDoubleZero.e164, '+6581234567');
+
+  const ruTrunk8 = parsePhoneNumber('8 (912) 345-67-89', 'RU', { interactive: true });
+  assert.equal(ruTrunk8.valid, true);
+  assert.equal(ruTrunk8.country.iso2, 'RU');
+  assert.equal(ruTrunk8.formattedNational, '(912) 345-67-89');
+  assert.equal(ruTrunk8.e164, '+79123456789');
+
+  // 5. Backend validatePhoneNumber handles both formatted user input & bare webhook digits
+  assert.deepEqual(validatePhoneNumber('+1 (415) 555-2671'), {
+    valid: true,
+    normalized: '+14155552671',
+  });
+  assert.deepEqual(validatePhoneNumber('+44 (0) 7911 123456'), {
+    valid: true,
+    normalized: '+447911123456',
+  });
+  assert.deepEqual(validatePhoneNumber('14155552671'), {
+    valid: true,
+    normalized: '+14155552671',
+  });
+  assert.deepEqual(validatePhoneNumber('447911123456'), {
+    valid: true,
+    normalized: '+447911123456',
+  });
+  assert.equal(validatePhoneNumber('+1 (015) 555-2671').valid, false);
+  assert.equal(validatePhoneNumber('abc-123-4567').valid, false);
+
+  // 6. Country search filter works by localized name, ISO2, and dial code
+  assert.ok(filterPhoneCountries('amerika', 'id').some((c) => c.iso2 === 'US'));
+  assert.ok(filterPhoneCountries('+44', 'en').some((c) => c.iso2 === 'GB'));
+  assert.ok(filterPhoneCountries('id', 'id').some((c) => c.iso2 === 'ID'));
+});
+
+
+
 
 
 

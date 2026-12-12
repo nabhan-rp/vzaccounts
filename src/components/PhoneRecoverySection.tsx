@@ -19,6 +19,7 @@ import {
 } from '../lib/apiClient';
 import { DICTIONARY, type Locale } from '../lib/i18n';
 import { getActivePhoneChannels } from '../lib/socialOAuth';
+import { PhoneNumberInput } from './PhoneNumberInput';
 import { ErrorBanner, FloatingInput, PrimaryButton, TextButton } from './UiPrimitives';
 
 interface PhoneRecoverySectionProps {
@@ -247,17 +248,17 @@ export function PhoneRecoverySection({
       {/* STAGE 1: Enter phone number */}
       {stage === 'input' && (
         <form onSubmit={handleLookupPhone} className="space-y-4">
-          <FloatingInput
+          <PhoneNumberInput
             label={locale === 'id' ? 'Nomor telepon terdaftar' : 'Registered phone number'}
-            type="tel"
-            inputMode="tel"
+            locale={locale}
             value={phoneInput}
-            onChange={(e) => setPhoneInput(e.target.value)}
+            onChange={(nextPhone) => setPhoneInput(nextPhone)}
             helperText={
               locale === 'id'
-                ? 'Contoh: 081234567890 atau +6281234567890. Kami akan mendeteksi aplikasi verifikasi Anda secara otomatis.'
-                : 'Example: +6281234567890. We will automatically detect your previously verified messaging app.'
+                ? 'Ketik nomor lokal (08...) atau tempel format internasional (+1, +62, dll.). Aplikasi verifikasi Anda akan terdeteksi otomatis.'
+                : 'Enter a local number or paste an international number (+1, +62, etc.). Your verified messaging app will be detected automatically.'
             }
+            disabled={loading}
             autoFocus
             required
           />

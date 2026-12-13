@@ -13,6 +13,7 @@ import {
   buildTotpOtpauthUri,
   constantTimeEqualString,
   evaluateLogin2faPolicy,
+  evaluateOAuthTokenClientAuth,
   evaluatePasswordStrength,
   extractOriginFromUri,
   generateBase32Secret,
@@ -693,7 +694,7 @@ async function createServer() {
   });
 
   app.options(
-    ['/oauth/token', '/oauth/userinfo', '/api/auth/oauth2/userinfo', '/oauth/revoke', '/oauth/logout'],
+    ['/oauth/token', '/oauth/userinfo', '/userinfo', '/api/auth/oauth2/userinfo', '/oauth/revoke', '/oauth/logout'],
     (req, res) => {
       applyOidcCors(req, res, false);
       res.status(204).end();
@@ -715,7 +716,7 @@ async function createServer() {
       end_session_endpoint: `${issuer}/oauth/logout`,
       jwks_uri: `${issuer}/.well-known/jwks.json`,
       response_types_supported: ['code'],
-      grant_types_supported: ['authorization_code', 'refresh_token'],
+      grant_types_supported: ['authorization_code'],
       subject_types_supported: ['public'],
       id_token_signing_alg_values_supported: ['ES256'],
       scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
@@ -3020,22 +3021,63 @@ async function createServer() {
 
   app.post('/oauth/token', async (req, res) => {
     applyOidcCors(req, res, false);
-    const { grant_type, code, client_id, client_secret, redirect_uri, code_verifier } = (req.body ?? {}) as Record<
-      string,
-      string
-    >;
-    if (grant_type !== 'authorization_code' || !code || !client_id || !redirect_uri) {
+    const body = (req.body ?? {}) as Record<string, string>;
+    let client_id = body.client_id ?? '';
+    let client_secret = body.client_secret ?? '';
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Basic ')) {
+      try {
+        const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
+        const colonIdx = decoded.indexOf(':');
+        if (colonIdx > 0) {
+          const basicId = decodeURIComponent(decoded.slice(0, colonIdx));
+          const basicSecret = decodeURIComponent(decoded.slice(colonIdx + 1));
+          if (!client_id) client_id = basicId;
+          if (!client_secret) client_secret = basicSecret;
+        }
+      } catch {
+        // Ignore malformed Basic Authorization header
+      }
+    }
+
+    const { grant_type, code, redirect_uri, code_verifier } = body;
+    if (grant_type !== 'authorization_code') {
+      return res.status(400).json({ error: 'unsupported_grant_type' });
+    }
+    if (!code || !client_id || !redirect_uri) {
       return res.status(400).json({ error: 'invalid_request' });
     }
     const clientRecord = oauthClientsStore.get(client_id);
     if (!clientRecord) {
-      return res.status(401).json({ error: 'invalid_client' });
+      return res.status(401).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
     }
-    if (clientRecord.clientType === 'confidential' && clientRecord.clientSecretHash) {
-      if (!client_secret || !constantTimeEqualString(sha256(client_secret), clientRecord.clientSecretHash)) {
-        return res.status(401).json({ error: 'invalid_client' });
+
+    const clientSecretMatches = Boolean(
+      clientRecord.clientSecretHash &&
+        client_secret &&
+        constantTimeEqualString(sha256(client_secret), clientRecord.clientSecretHash.toLowerCase())
+    );
+    if (clientRecord.clientSecretHash) {
+      if (!client_secret) {
+        return res.status(401).json({
+          error: 'invalid_client',
+          error_description: 'Missing client_secret for confidential client',
+        });
       }
+      if (!clientSecretMatches) {
+        return res.status(401).json({
+          error: 'invalid_client',
+          error_description: 'Invalid client_secret',
+        });
+      }
+    } else if (client_secret) {
+      return res.status(401).json({
+        error: 'invalid_client',
+        error_description:
+          'Client secret was provided, but client_secret_hash is not configured in vzaccounts oauth_clients',
+      });
     }
+
     const stored = oauthCodes.get(code);
     oauthCodes.delete(code);
     if (
@@ -3046,10 +3088,25 @@ async function createServer() {
     ) {
       return res.status(400).json({ error: 'invalid_grant' });
     }
-    if (stored.codeChallenge) {
-      const ok = await verifyPkceS256(code_verifier ?? '', stored.codeChallenge);
-      if (!ok) return res.status(400).json({ error: 'invalid_grant' });
+
+    const pkceVerified = stored.codeChallenge
+      ? await verifyPkceS256(code_verifier ?? '', stored.codeChallenge)
+      : false;
+    const clientAuthCheck = evaluateOAuthTokenClientAuth({
+      clientType: clientRecord.clientType,
+      hasClientSecretHash: Boolean(clientRecord.clientSecretHash),
+      clientSecretProvided: Boolean(client_secret),
+      clientSecretMatches,
+      hasPkceChallenge: Boolean(stored.codeChallenge),
+      pkceVerified,
+    });
+    if (!clientAuthCheck.ok) {
+      return res.status(clientAuthCheck.status).json({
+        error: clientAuthCheck.error,
+        error_description: clientAuthCheck.errorDescription,
+      });
     }
+
     const user = usersById.get(stored.userId);
     if (!user) return res.status(400).json({ error: 'invalid_grant' });
 
@@ -3129,8 +3186,8 @@ async function createServer() {
     });
   };
 
-  app.get(['/oauth/userinfo', '/api/auth/oauth2/userinfo'], handleOidcUserinfo);
-  app.post(['/oauth/userinfo', '/api/auth/oauth2/userinfo'], handleOidcUserinfo);
+  app.get(['/oauth/userinfo', '/userinfo', '/api/auth/oauth2/userinfo'], handleOidcUserinfo);
+  app.post(['/oauth/userinfo', '/userinfo', '/api/auth/oauth2/userinfo'], handleOidcUserinfo);
 
   app.post('/oauth/revoke', (req, res) => {
     applyOidcCors(req, res, false);

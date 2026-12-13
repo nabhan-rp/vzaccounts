@@ -31,6 +31,7 @@ import {
   buildTotpOtpauthUri,
   constantTimeEqualString,
   evaluateLogin2faPolicy,
+  evaluateOAuthTokenClientAuth,
   evaluateOneTimeUsernameClaim,
   evaluatePasswordStrength,
   extractOriginFromUri,
@@ -1361,6 +1362,7 @@ export default {
       if (
         path === '/oauth/token' ||
         path === '/oauth/userinfo' ||
+        path === '/userinfo' ||
         path === '/api/auth/oauth2/userinfo' ||
         path === '/oauth/revoke' ||
         path === '/oauth/logout'
@@ -1388,7 +1390,7 @@ export default {
           end_session_endpoint: `${issuer}/oauth/logout`,
           jwks_uri: `${issuer}/.well-known/jwks.json`,
           response_types_supported: ['code'],
-          grant_types_supported: ['authorization_code', 'refresh_token'],
+          grant_types_supported: ['authorization_code'],
           subject_types_supported: ['public'],
           id_token_signing_alg_values_supported: ['ES256'],
           scopes_supported: ['openid', 'profile', 'email', 'vz.mail', 'vz.security'],
@@ -1997,13 +1999,41 @@ export default {
           return json({ ok: false, error: 'INVALID_CLIENT_ID' }, 400);
         }
 
-        const existing = await env.AUTH_DB.prepare(
+        let existing = await env.AUTH_DB.prepare(
           `SELECT client_id, client_type, owner_user_id
            FROM oauth_clients WHERE client_id = ? LIMIT 1`
         )
           .bind(cleanId)
           .first<{ client_id: string; client_type: string; owner_user_id: string | null }>();
-        if (!existing) return json({ ok: false, error: 'CLIENT_NOT_FOUND' }, 404);
+        if (!existing) {
+          const staticFirstParty = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === cleanId);
+          if (staticFirstParty && !body.ownerUserId) {
+            await env.AUTH_DB.prepare(
+              `INSERT OR IGNORE INTO oauth_clients (
+                client_id, client_name, service_domain, description_id, description_en,
+                client_type, redirect_uris_json, allowed_scopes_json, first_party
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+            )
+              .bind(
+                staticFirstParty.clientId,
+                staticFirstParty.name,
+                staticFirstParty.domain,
+                staticFirstParty.description.id,
+                staticFirstParty.description.en,
+                staticFirstParty.clientType,
+                JSON.stringify(staticFirstParty.redirectUris),
+                JSON.stringify(staticFirstParty.allowedScopes)
+              )
+              .run();
+            existing = {
+              client_id: staticFirstParty.clientId,
+              client_type: staticFirstParty.clientType,
+              owner_user_id: null,
+            };
+          } else {
+            return json({ ok: false, error: 'CLIENT_NOT_FOUND' }, 404);
+          }
+        }
 
         if (body.ownerUserId && existing.owner_user_id !== body.ownerUserId) {
           return json({ ok: false, error: 'FORBIDDEN' }, 403);
@@ -2146,16 +2176,47 @@ export default {
 
       const registeredClient = await loadOAuthClientById(env, clientId);
       if (!registeredClient) {
-        return json({ error: 'invalid_client' }, 401, corsHeaders);
+        return json({ error: 'invalid_client', error_description: 'Unknown client_id' }, 401, corsHeaders);
       }
+
+      let clientSecretMatches = false;
+      if (registeredClient.clientSecretHash && clientSecret) {
+        const providedHash = await sha256Hex(clientSecret);
+        clientSecretMatches = constantTimeEqualString(
+          providedHash,
+          registeredClient.clientSecretHash.toLowerCase()
+        );
+      }
+
+      // Pre-check client_secret before consuming the single-use authorization code
       if (registeredClient.clientSecretHash) {
         if (!clientSecret) {
-          return json({ error: 'invalid_client' }, 401, corsHeaders);
+          return json(
+            {
+              error: 'invalid_client',
+              error_description: 'Missing client_secret for confidential client',
+            },
+            401,
+            corsHeaders
+          );
         }
-        const providedHash = await sha256Hex(clientSecret);
-        if (!constantTimeEqualString(providedHash, registeredClient.clientSecretHash.toLowerCase())) {
-          return json({ error: 'invalid_client' }, 401, corsHeaders);
+        if (!clientSecretMatches) {
+          return json(
+            { error: 'invalid_client', error_description: 'Invalid client_secret' },
+            401,
+            corsHeaders
+          );
         }
+      } else if (clientSecret) {
+        return json(
+          {
+            error: 'invalid_client',
+            error_description:
+              'Client secret was provided, but client_secret_hash is not configured in vzaccounts oauth_clients',
+          },
+          401,
+          corsHeaders
+        );
       }
 
       const storedRaw = await env.SESSION_KV.get(`oauth_code:${code}`);
@@ -2178,19 +2239,21 @@ export default {
         return json({ error: 'invalid_grant' }, 400, corsHeaders);
       }
 
-      if (authCode.codeChallenge) {
-        const pkceOk = await verifyPkceS256(codeVerifier || '', authCode.codeChallenge);
-        if (!pkceOk) {
-          return json(
-            { error: 'invalid_grant', error_description: 'PKCE verification failed' },
-            400,
-            corsHeaders
-          );
-        }
-      } else if (!registeredClient.clientSecretHash) {
+      const pkceVerified = authCode.codeChallenge
+        ? await verifyPkceS256(codeVerifier || '', authCode.codeChallenge)
+        : false;
+      const clientAuthCheck = evaluateOAuthTokenClientAuth({
+        clientType: registeredClient.clientType,
+        hasClientSecretHash: Boolean(registeredClient.clientSecretHash),
+        clientSecretProvided: Boolean(clientSecret),
+        clientSecretMatches,
+        hasPkceChallenge: Boolean(authCode.codeChallenge),
+        pkceVerified,
+      });
+      if (!clientAuthCheck.ok) {
         return json(
-          { error: 'invalid_grant', error_description: 'PKCE or client secret required' },
-          400,
+          { error: clientAuthCheck.error, error_description: clientAuthCheck.errorDescription },
+          clientAuthCheck.status,
           corsHeaders
         );
       }
@@ -2259,7 +2322,7 @@ export default {
     }
 
     if (
-      (path === '/oauth/userinfo' || path === '/api/auth/oauth2/userinfo') &&
+      (path === '/oauth/userinfo' || path === '/userinfo' || path === '/api/auth/oauth2/userinfo') &&
       (request.method === 'GET' || request.method === 'POST')
     ) {
       const corsHeaders = await resolveWorkerOidcCors(request, env, false);

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   VZ_ECOSYSTEM_OAUTH_CLIENTS,
   appendSocialLinkResultParams,
@@ -7,6 +9,7 @@ import {
   buildTotpOtpauthUri,
   derivePkceChallengeS256,
   evaluateLogin2faPolicy,
+  evaluateOAuthTokenClientAuth,
   evaluateOneTimeUsernameClaim,
   evaluatePasswordStrength,
   extractOriginFromUri,
@@ -1244,6 +1247,201 @@ test('international phone engine auto-corrects local 08xx, handles US/EU parenth
   assert.ok(filterPhoneCountries('amerika', 'id').some((c) => c.iso2 === 'US'));
   assert.ok(filterPhoneCountries('+44', 'en').some((c) => c.iso2 === 'GB'));
   assert.ok(filterPhoneCountries('id', 'id').some((c) => c.iso2 === 'ID'));
+});
+
+test('synced VZ ecosystem OAuth clients cover vzstudio, codeplace, vzlibrary /api/auth/callback, confidential clients, and vzdesk 23 URIs', () => {
+  // 1. VZ Studio (new repo)
+  assert.equal(validateOAuthRedirect('vzstudio', 'https://studio.vz.gay/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vzstudio', 'https://photo.vz.gay/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vzstudio', 'https://photos.vz.gay/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vzstudio', 'https://media.vz.gay/auth/callback').valid, true);
+
+  // 2. VZ CodePlace (`codeplace` primary ID + root origin callback, plus `vzcodeplace` alias)
+  assert.equal(validateOAuthRedirect('codeplace', 'https://codeplace.vz.gay').valid, true);
+  assert.equal(validateOAuthRedirect('codeplace', 'https://codeplace.vz.gay/').valid, true);
+  assert.equal(validateOAuthRedirect('codeplace', 'https://codeplace.vz.gay/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vzcodeplace', 'https://codeplace.vz.gay').valid, true);
+
+  // 3. VZ Library (all 6 hosts with both /api/auth/callback and /auth/callback + confidential)
+  const vzlibrary = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === 'vzlibrary');
+  assert.equal(vzlibrary?.clientType, 'confidential');
+  for (const host of ['library', 'books', 'comic', 'manga', 'science', 'knowledge']) {
+    assert.equal(
+      validateOAuthRedirect('vzlibrary', `https://${host}.vz.gay/api/auth/callback`).valid,
+      true
+    );
+    assert.equal(
+      validateOAuthRedirect('vzlibrary', `https://${host}.vz.gay/auth/callback`).valid,
+      true
+    );
+  }
+
+  // 4. Upgraded confidential clients (`vztour`, `vznurdb`, `vzbuilder`, `vzprofile`, `vzpay`, `vzforum`, `vzjournal`)
+  for (const cid of ['vztour', 'vznurdb', 'vzbuilder', 'vzprofile', 'vzpay', 'vzforum', 'vzjournal']) {
+    const rec = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === cid);
+    assert.equal(rec?.clientType, 'confidential', `${cid} should be confidential`);
+  }
+  assert.equal(validateOAuthRedirect('vznurdb', 'https://nurdb.vz.gay/api/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vznurdb', 'https://nurdb.vz.gay/auth/callback').valid, false);
+  assert.equal(validateOAuthRedirect('vzads', 'https://ads.vz.gay/auth/callback/').valid, true);
+
+  // 5. VZ Desk 23 redirect URIs pass validateOAuthClientRegistration (limit raised from 20 -> 50)
+  const vzdesk = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === 'vzdesk');
+  assert.ok(vzdesk && vzdesk.redirectUris.length === 23);
+  const deskReg = validateOAuthClientRegistration({
+    clientId: vzdesk.clientId,
+    clientName: vzdesk.name,
+    serviceDomain: vzdesk.domain,
+    descriptionId: vzdesk.description.id,
+    descriptionEn: vzdesk.description.en,
+    clientType: 'confidential',
+    redirectUris: vzdesk.redirectUris,
+    allowedScopes: vzdesk.allowedScopes,
+    firstParty: true,
+  });
+  assert.equal(deskReg.valid, true);
+
+  // 51 redirect URIs still rejected
+  const tooMany = validateOAuthClientRegistration({
+    clientId: 'vzbulk',
+    clientName: 'VZ Bulk',
+    serviceDomain: 'bulk.vz.gay',
+    redirectUris: Array.from({ length: 51 }, (_, i) => `https://s${i}.vz.gay/auth/callback`),
+  });
+  assert.equal(tooMany.valid, false);
+  if (!tooMany.valid) assert.equal(tooMany.reason, 'TOO_MANY_REDIRECT_URIS');
+});
+
+test('evaluateOAuthTokenClientAuth enforces confidential client secrets, catches unprovisioned D1 secret drift, and requires PKCE fallback', () => {
+  assert.deepEqual(
+    evaluateOAuthTokenClientAuth({
+      clientType: 'confidential',
+      hasClientSecretHash: true,
+      clientSecretProvided: true,
+      clientSecretMatches: true,
+      hasPkceChallenge: true,
+      pkceVerified: true,
+    }),
+    { ok: true }
+  );
+
+  assert.deepEqual(
+    evaluateOAuthTokenClientAuth({
+      clientType: 'confidential',
+      hasClientSecretHash: true,
+      clientSecretProvided: true,
+      clientSecretMatches: true,
+      hasPkceChallenge: false,
+      pkceVerified: false,
+    }),
+    { ok: true }
+  );
+
+  const missingSecret = evaluateOAuthTokenClientAuth({
+    clientType: 'confidential',
+    hasClientSecretHash: true,
+    clientSecretProvided: false,
+    clientSecretMatches: false,
+    hasPkceChallenge: true,
+    pkceVerified: true,
+  });
+  assert.equal(missingSecret.ok, false);
+  if (!missingSecret.ok) {
+    assert.equal(missingSecret.status, 401);
+    assert.equal(missingSecret.error, 'invalid_client');
+  }
+
+  const badSecret = evaluateOAuthTokenClientAuth({
+    clientType: 'confidential',
+    hasClientSecretHash: true,
+    clientSecretProvided: true,
+    clientSecretMatches: false,
+    hasPkceChallenge: true,
+    pkceVerified: true,
+  });
+  assert.equal(badSecret.ok, false);
+  if (!badSecret.ok) {
+    assert.equal(badSecret.status, 401);
+    assert.equal(badSecret.error, 'invalid_client');
+  }
+
+  const driftSecret = evaluateOAuthTokenClientAuth({
+    clientType: 'confidential',
+    hasClientSecretHash: false,
+    clientSecretProvided: true,
+    clientSecretMatches: false,
+    hasPkceChallenge: true,
+    pkceVerified: true,
+  });
+  assert.equal(driftSecret.ok, false);
+  if (!driftSecret.ok) {
+    assert.equal(driftSecret.status, 401);
+    assert.equal(driftSecret.error, 'invalid_client');
+    assert.match(driftSecret.errorDescription, /client_secret_hash/);
+  }
+
+  assert.deepEqual(
+    evaluateOAuthTokenClientAuth({
+      clientType: 'confidential',
+      hasClientSecretHash: false,
+      clientSecretProvided: false,
+      clientSecretMatches: false,
+      hasPkceChallenge: true,
+      pkceVerified: true,
+    }),
+    { ok: true }
+  );
+
+  const noProof = evaluateOAuthTokenClientAuth({
+    clientType: 'public',
+    hasClientSecretHash: false,
+    clientSecretProvided: false,
+    clientSecretMatches: false,
+    hasPkceChallenge: false,
+    pkceVerified: false,
+  });
+  assert.equal(noProof.ok, false);
+  if (!noProof.ok) {
+    assert.equal(noProof.status, 400);
+    assert.equal(noProof.error, 'invalid_grant');
+  }
+});
+
+test('cloudflare/schema.sql and cloudflare/migration-sync-oauth-clients.sql stay 100% in sync with VZ_ECOSYSTEM_OAUTH_CLIENTS', () => {
+  const rootDir = process.cwd();
+  const sqlFiles = [
+    path.join(rootDir, 'cloudflare', 'schema.sql'),
+    path.join(rootDir, 'cloudflare', 'migration-sync-oauth-clients.sql'),
+  ];
+
+  for (const filePath of sqlFiles) {
+    const content = fs.readFileSync(filePath, 'utf8');
+    assert.match(content, /ON CONFLICT\(client_id\) DO UPDATE SET/);
+    assert.match(content, /WHEN oauth_clients\.client_secret_hash IS NOT NULL THEN 'confidential'/);
+    assert.match(content, /CREATE INDEX IF NOT EXISTS idx_users_phone_number ON users \(phone_number\)/);
+
+    const parsedClients = new Map<string, { clientType: string; redirectUris: string[] }>();
+    const tupleRegex =
+      /\('([a-z0-9._-]+)',\s*'[^']*',\s*'[^']*',\s*'[^']*',\s*'[^']*',\s*'(public|confidential)',\s*'(\[[^\]]*\])'/g;
+    for (const m of content.matchAll(tupleRegex)) {
+      parsedClients.set(m[1], {
+        clientType: m[2],
+        redirectUris: JSON.parse(m[3]) as string[],
+      });
+    }
+
+    assert.equal(
+      parsedClients.size,
+      VZ_ECOSYSTEM_OAUTH_CLIENTS.length,
+      `${path.basename(filePath)} client count mismatch`
+    );
+    for (const c of VZ_ECOSYSTEM_OAUTH_CLIENTS) {
+      const row = parsedClients.get(c.clientId);
+      assert.ok(row, `${c.clientId} missing in ${path.basename(filePath)}`);
+      assert.equal(row.clientType, c.clientType, `${c.clientId} client_type mismatch`);
+      assert.deepEqual(row.redirectUris, c.redirectUris, `${c.clientId} redirect_uris mismatch`);
+    }
+  }
 });
 
 

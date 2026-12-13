@@ -702,13 +702,19 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
       id: 'Perpustakaan terpadu buku, komik, manga, dan artikel sains VZ',
       en: 'Unified library for books, comics, manga, and science articles',
     },
-    clientType: 'public',
+    clientType: 'confidential',
     redirectUris: [
+      'https://library.vz.gay/api/auth/callback',
       'https://library.vz.gay/auth/callback',
+      'https://books.vz.gay/api/auth/callback',
       'https://books.vz.gay/auth/callback',
+      'https://comic.vz.gay/api/auth/callback',
       'https://comic.vz.gay/auth/callback',
+      'https://manga.vz.gay/api/auth/callback',
       'https://manga.vz.gay/auth/callback',
+      'https://science.vz.gay/api/auth/callback',
       'https://science.vz.gay/auth/callback',
+      'https://knowledge.vz.gay/api/auth/callback',
       'https://knowledge.vz.gay/auth/callback',
     ],
     allowedScopes: ['openid', 'profile', 'email'],
@@ -769,7 +775,7 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
       id: 'Pariwisata, peta perjalanan, komunitas, dan pemesanan VZ',
       en: 'Travel, maps, community, and bookings portal',
     },
-    clientType: 'public',
+    clientType: 'confidential',
     redirectUris: ['https://tour.vz.gay/auth/callback'],
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
@@ -857,7 +863,27 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
       en: 'Advertising and campaign platform in the VZ ecosystem',
     },
     clientType: 'public',
-    redirectUris: ['https://ads.vz.gay/auth/callback'],
+    redirectUris: [
+      'https://ads.vz.gay/auth/callback',
+      'https://ads.vz.gay/auth/callback/',
+    ],
+    allowedScopes: ['openid', 'profile', 'email'],
+    firstParty: true,
+  },
+  {
+    clientId: 'codeplace',
+    name: 'VZ CodePlace',
+    domain: 'codeplace.vz.gay',
+    description: {
+      id: 'Platform kode sumber terbuka dan marketplace pengembang VZ',
+      en: 'Open-source code repository and developer marketplace',
+    },
+    clientType: 'public',
+    redirectUris: [
+      'https://codeplace.vz.gay',
+      'https://codeplace.vz.gay/',
+      'https://codeplace.vz.gay/auth/callback',
+    ],
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
   },
@@ -870,7 +896,11 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
       en: 'Open-source code repository and developer marketplace',
     },
     clientType: 'public',
-    redirectUris: ['https://codeplace.vz.gay/auth/callback'],
+    redirectUris: [
+      'https://codeplace.vz.gay',
+      'https://codeplace.vz.gay/',
+      'https://codeplace.vz.gay/auth/callback',
+    ],
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
   },
@@ -924,7 +954,7 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
       id: 'Database dan layanan aplikasi VZ NurDB',
       en: 'VZ NurDB database and application service',
     },
-    clientType: 'public',
+    clientType: 'confidential',
     redirectUris: ['https://nurdb.vz.gay/api/auth/callback'],
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
@@ -955,7 +985,105 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
   },
+  {
+    clientId: 'vzstudio',
+    name: 'VZ Studio',
+    domain: 'studio.vz.gay',
+    description: {
+      id: 'Studio kreatif multimedia, foto, desain, dan penyuntingan VZ',
+      en: 'VZ multimedia creative studio for photo, design, and editing',
+    },
+    clientType: 'public',
+    redirectUris: [
+      'https://studio.vz.gay/auth/callback',
+      'https://photo.vz.gay/auth/callback',
+      'https://photos.vz.gay/auth/callback',
+      'https://media.vz.gay/auth/callback',
+    ],
+    allowedScopes: ['openid', 'profile', 'email'],
+    firstParty: true,
+  },
 ];
+
+export interface OAuthTokenClientAuthInput {
+  clientType: 'public' | 'confidential';
+  hasClientSecretHash: boolean;
+  clientSecretProvided: boolean;
+  clientSecretMatches: boolean;
+  hasPkceChallenge: boolean;
+  pkceVerified: boolean;
+}
+
+export type OAuthTokenClientAuthResult =
+  | { ok: true }
+  | {
+      ok: false;
+      status: 400 | 401;
+      error: 'invalid_client' | 'invalid_grant';
+      errorDescription: string;
+    };
+
+/**
+ * Evaluates OAuth 2.1 / OIDC token-endpoint client authentication & PKCE rules.
+ * - Whenever `client_secret_hash` is provisioned in D1, a matching `client_secret`
+ *   (via `client_secret_basic` or `client_secret_post`) is strictly required.
+ * - If a client sends `client_secret` while `client_secret_hash` is still NULL in D1,
+ *   fail closed with an explicit error so operators immediately spot D1 secret drift.
+ * - If a client has no provisioned secret yet, PKCE S256 proof is mandatory.
+ */
+export function evaluateOAuthTokenClientAuth(
+  input: OAuthTokenClientAuthInput
+): OAuthTokenClientAuthResult {
+  if (input.hasClientSecretHash) {
+    if (!input.clientSecretProvided) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'invalid_client',
+        errorDescription: 'Missing client_secret for confidential client',
+      };
+    }
+    if (!input.clientSecretMatches) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'invalid_client',
+        errorDescription: 'Invalid client_secret',
+      };
+    }
+  } else if (input.clientSecretProvided) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'invalid_client',
+      errorDescription:
+        'Client secret was provided, but client_secret_hash is not configured in vzaccounts oauth_clients',
+    };
+  }
+
+  if (input.hasPkceChallenge) {
+    if (!input.pkceVerified) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'invalid_grant',
+        errorDescription: 'PKCE verification failed',
+      };
+    }
+  } else if (!input.hasClientSecretHash) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_grant',
+      errorDescription:
+        input.clientType === 'confidential'
+          ? 'PKCE code_verifier or provisioned client_secret_hash required'
+          : 'PKCE or client secret required',
+    };
+  }
+
+  return { ok: true };
+}
 
 export function validateOAuthRedirect(
   clientId: string,
@@ -1154,7 +1282,7 @@ export function validateOAuthClientRegistration(
   if (!Array.isArray(input.redirectUris) || input.redirectUris.length === 0) {
     return { valid: false, reason: 'REDIRECT_URIS_REQUIRED' };
   }
-  if (input.redirectUris.length > 20) {
+  if (input.redirectUris.length > 50) {
     return { valid: false, reason: 'TOO_MANY_REDIRECT_URIS' };
   }
 

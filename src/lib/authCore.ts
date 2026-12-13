@@ -1003,6 +1003,24 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
   },
+  {
+    clientId: 'vzshares',
+    name: 'VZ Shares',
+    domain: 'shares.vz.gay',
+    description: {
+      id: 'Distribusi dan berbagi berkas multi-mirror ekosistem VZ',
+      en: 'Multi-mirror file distribution and sharing in the VZ ecosystem',
+    },
+    clientType: 'confidential',
+    redirectUris: [
+      'https://shares.vz.gay/api/auth/callback',
+      'https://shares.vz.gay/auth/callback',
+      'https://share.vz.gay/api/auth/callback',
+      'https://share.vz.gay/auth/callback',
+    ],
+    allowedScopes: ['openid', 'profile', 'email'],
+    firstParty: true,
+  },
 ];
 
 export interface OAuthTokenClientAuthInput {

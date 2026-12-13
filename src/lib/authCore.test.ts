@@ -1276,11 +1276,15 @@ test('synced VZ ecosystem OAuth clients cover vzstudio, codeplace, vzlibrary /ap
     );
   }
 
-  // 4. Upgraded confidential clients (`vztour`, `vznurdb`, `vzbuilder`, `vzprofile`, `vzpay`, `vzforum`, `vzjournal`)
-  for (const cid of ['vztour', 'vznurdb', 'vzbuilder', 'vzprofile', 'vzpay', 'vzforum', 'vzjournal']) {
+  // 4. Upgraded confidential clients (`vzshares`, `vztour`, `vznurdb`, `vzbuilder`, `vzprofile`, `vzpay`, `vzforum`, `vzjournal`)
+  for (const cid of ['vzshares', 'vztour', 'vznurdb', 'vzbuilder', 'vzprofile', 'vzpay', 'vzforum', 'vzjournal']) {
     const rec = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === cid);
     assert.equal(rec?.clientType, 'confidential', `${cid} should be confidential`);
   }
+  assert.equal(validateOAuthRedirect('vzshares', 'https://shares.vz.gay/api/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vzshares', 'https://shares.vz.gay/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vzshares', 'https://share.vz.gay/api/auth/callback').valid, true);
+  assert.equal(validateOAuthRedirect('vzshares', 'https://share.vz.gay/auth/callback').valid, true);
   assert.equal(validateOAuthRedirect('vznurdb', 'https://nurdb.vz.gay/api/auth/callback').valid, true);
   assert.equal(validateOAuthRedirect('vznurdb', 'https://nurdb.vz.gay/auth/callback').valid, false);
   assert.equal(validateOAuthRedirect('vzads', 'https://ads.vz.gay/auth/callback/').valid, true);

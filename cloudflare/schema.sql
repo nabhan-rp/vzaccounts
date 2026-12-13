@@ -178,7 +178,8 @@ INSERT INTO oauth_clients (
   ('vznurdb', 'VZ NurDB', 'nurdb.vz.gay', 'Database dan layanan aplikasi VZ NurDB', 'VZ NurDB database and application service', 'confidential', '["https://nurdb.vz.gay/api/auth/callback"]', '["openid","profile","email"]', 1),
   ('vzwonderplace', 'VZ Wonderplace', 'wonderplace.vz.gay', 'Panel pengelolaan klien dan akun hosting VZ', 'Client and hosting account management portal', 'public', '["https://wonderplace.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
   ('vzsearch', 'VZ Search', 'search.vz.gay', 'Mesin pencari terbuka ekosistem VZ', 'Open search engine in the VZ ecosystem', 'public', '["https://search.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
-  ('vzstudio', 'VZ Studio', 'studio.vz.gay', 'Studio kreatif multimedia, foto, desain, dan penyuntingan VZ', 'VZ multimedia creative studio for photo, design, and editing', 'public', '["https://studio.vz.gay/auth/callback","https://photo.vz.gay/auth/callback","https://photos.vz.gay/auth/callback","https://media.vz.gay/auth/callback"]', '["openid","profile","email"]', 1)
+  ('vzstudio', 'VZ Studio', 'studio.vz.gay', 'Studio kreatif multimedia, foto, desain, dan penyuntingan VZ', 'VZ multimedia creative studio for photo, design, and editing', 'public', '["https://studio.vz.gay/auth/callback","https://photo.vz.gay/auth/callback","https://photos.vz.gay/auth/callback","https://media.vz.gay/auth/callback"]', '["openid","profile","email"]', 1),
+  ('vzshares', 'VZ Shares', 'shares.vz.gay', 'Distribusi dan berbagi berkas multi-mirror ekosistem VZ', 'Multi-mirror file distribution and sharing in the VZ ecosystem', 'confidential', '["https://shares.vz.gay/api/auth/callback","https://shares.vz.gay/auth/callback","https://share.vz.gay/api/auth/callback","https://share.vz.gay/auth/callback"]', '["openid","profile","email"]', 1)
 ON CONFLICT(client_id) DO UPDATE SET
   client_name = excluded.client_name,
   service_domain = excluded.service_domain,

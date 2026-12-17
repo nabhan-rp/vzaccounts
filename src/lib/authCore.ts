@@ -968,7 +968,10 @@ export const VZ_ECOSYSTEM_OAUTH_CLIENTS: readonly VzOAuthClient[] = [
       en: 'Client and hosting account management portal',
     },
     clientType: 'public',
-    redirectUris: ['https://wonderplace.vz.gay/auth/callback'],
+    redirectUris: [
+      'https://wonderplace.vz.gay/auth/callback',
+      'https://wonderplace.vz.gay/login-with.php?provider=Auth0',
+    ],
     allowedScopes: ['openid', 'profile', 'email'],
     firstParty: true,
   },

@@ -1288,6 +1288,15 @@ test('synced VZ ecosystem OAuth clients cover vzstudio, codeplace, vzlibrary /ap
   assert.equal(validateOAuthRedirect('vznurdb', 'https://nurdb.vz.gay/api/auth/callback').valid, true);
   assert.equal(validateOAuthRedirect('vznurdb', 'https://nurdb.vz.gay/auth/callback').valid, false);
   assert.equal(validateOAuthRedirect('vzads', 'https://ads.vz.gay/auth/callback/').valid, true);
+  assert.equal(
+    validateOAuthRedirect('vzwonderplace', 'https://wonderplace.vz.gay/auth/callback').valid,
+    true
+  );
+  assert.equal(
+    validateOAuthRedirect('vzwonderplace', 'https://wonderplace.vz.gay/login-with.php?provider=Auth0')
+      .valid,
+    true
+  );
 
   // 5. VZ Desk 23 redirect URIs pass validateOAuthClientRegistration (limit raised from 20 -> 50)
   const vzdesk = VZ_ECOSYSTEM_OAUTH_CLIENTS.find((c) => c.clientId === 'vzdesk');
